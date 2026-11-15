@@ -33,6 +33,12 @@
     --shadow-glow-check: 0 0 25px rgba(225, 29, 72, 0.8);
 
     --board-container-max: 620px;
+
+    /* Vertical space reserved for the stacked cards around the board. Used by
+       the board width formula so the reserve is the same on both sides of every
+       breakpoint: a reserve that jumps at a threshold makes the board shrink
+       when the window grows. */
+    --board-vh-reserve: 88px;
 }
 
 * {
@@ -463,9 +469,12 @@ body {
     --frame-pad: 4px;
     position: relative;
     display: block;
-    width: min(100%, calc(100vh - 88px));
-    width: min(100%, calc(100dvh - 88px));
+    width: min(100%, calc(100vh - var(--board-vh-reserve)));
+    width: min(100%, calc(100dvh - var(--board-vh-reserve)));
     aspect-ratio: 1 / 1;
+    /* Never let a flex parent squeeze the container vertically: the aspect
+       ratio is the only source of height, so the board stays square. */
+    flex: 0 0 auto;
     margin-inline: auto;
     background: #271e16;
     border-radius: 10px;
@@ -479,8 +488,13 @@ body {
     position: absolute;
     inset: var(--frame-pad);
     display: grid;
-    grid-template-columns: repeat(8, 1fr);
-    grid-template-rows: repeat(8, 1fr);
+    /* minmax(0, 1fr) instead of 1fr: a plain 1fr track has an `auto` minimum,
+       so a row holding a piece was forced to at least 86% of the cell width
+       (the percentage height of .chess-piece). On a board wider than tall
+       that made full rows push empty rows down and one rank visually
+       collapsed. A zero minimum keeps all eight tracks exactly equal. */
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    grid-template-rows: repeat(8, minmax(0, 1fr));
     min-width: 0;
     min-height: 0;
     border-radius: 5px;
@@ -598,6 +612,8 @@ body {
     display: flex;
     align-items: center;
     justify-content: center;
+    min-width: 0;
+    min-height: 0;
     cursor: pointer;
     transition: background 0.15s ease;
     touch-action: manipulation;
@@ -1695,23 +1711,30 @@ body {
         display: contents;
     }
 
-    #topPlayerCard {
-        order: 1;
-        width: 100%;
-        max-width: var(--board-container-max);
-    }
-
+    /* The board goes first in the stacked layout: the opponent card is ~240px
+       tall, so starting the board below it pushed 180px of the board past the
+       fold even though the board itself fits the viewport (§12.10). */
     .board-wrapper {
-        order: 2;
+        order: 1;
         width: 100%;
         max-width: 100%;
     }
 
-    /* Keep the board inside the first screen even when the stacked player
-       cards are tall. */
+    #topPlayerCard {
+        order: 2;
+        width: 100%;
+        max-width: var(--board-container-max);
+    }
+
+    /* The board is the main element of the stacked layout, so it is limited by
+       the viewport width. The height reserve is still applied as a third limit,
+       otherwise the board grows taller than the screen (845px on a 900x620
+       viewport) and the whole lower half has to be scrolled. Both limits use
+       the same reserve as the landscape branch, which also keeps the board size
+       continuous across the 560/561 px breakpoint. */
     .board-container {
-        width: min(100%, calc(100vh - 340px));
-        width: min(100%, calc(100dvh - 340px));
+        width: min(100%, calc(100vw - 24px));
+        width: min(100%, calc(100vw - 24px), calc(100dvh - var(--board-vh-reserve)));
     }
 
     #bottomPlayerCard {
@@ -1859,11 +1882,11 @@ body {
         padding: 1px 3px;
     }
 
-    /* Board Container */
+    /* Board Container: same rule as the stacked layout (width + height cap). */
     .board-container {
         --frame-pad: 3px;
-        width: min(100%, calc(100vh - 230px));
-        width: min(100%, calc(100dvh - 230px));
+        width: min(100%, calc(100vw - 24px));
+        width: min(100%, calc(100vw - 24px), calc(100dvh - var(--board-vh-reserve)));
         border-width: 2px;
         border-radius: var(--radius-sm);
     }
@@ -1963,8 +1986,8 @@ body {
 @media (max-width: 440px) {
     .board-container {
         --frame-pad: 2px;
-        width: min(100%, calc(100vh - 210px));
-        width: min(100%, calc(100dvh - 210px));
+        width: min(100%, calc(100vw - 24px));
+        width: min(100%, calc(100vw - 24px), calc(100dvh - var(--board-vh-reserve)));
         border-width: 2px;
         border-radius: var(--radius-sm);
     }
@@ -2151,8 +2174,8 @@ body {
 
     .board-container {
         --frame-pad: 2px;
-        width: min(calc(100vh - 32px), calc(100vw - 302px));
-        width: min(calc(100dvh - 32px), calc(100vw - 302px));
+        width: min(calc(100vh - var(--board-vh-reserve)), calc(100vw - 302px));
+        width: min(calc(100dvh - var(--board-vh-reserve)), calc(100vw - 302px));
         border-width: 2px;
         border-radius: var(--radius-sm);
         box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
@@ -2399,8 +2422,8 @@ body {
 /* Extra-compact for very short landscape heights (<= 360px, e.g. Galaxy S / iPhone 5/SE landscape) */
 @media (orientation: landscape) and (max-height: 360px) {
     .board-container {
-        width: min(calc(100vh - 28px), calc(100vw - 302px));
-        width: min(calc(100dvh - 28px), calc(100vw - 302px));
+        width: min(calc(100vh - var(--board-vh-reserve)), calc(100vw - 302px));
+        width: min(calc(100dvh - var(--board-vh-reserve)), calc(100vw - 302px));
     }
 
     .captures-container {
