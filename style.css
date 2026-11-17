@@ -81,6 +81,9 @@ body {
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    /* 44px is the recommended minimum touch target (the buttons are used on
+       phones and tablets in the stacked layout). */
+    min-height: 44px;
     padding: 9px 18px;
     font-size: 0.9rem;
     font-weight: 600;
@@ -127,8 +130,8 @@ body {
 }
 
 .game-menu-btn {
-    width: 42px;
-    height: 42px;
+    width: 44px;
+    height: 44px;
     padding: 0;
     justify-content: center;
     font-size: 1.35rem;
@@ -155,6 +158,12 @@ body {
     top: calc(100% + 8px);
     right: 0;
     width: min(260px, calc(100vw - 28px));
+    /* 44px button + 8px gap + the floating menu offset: keep the panel inside
+       short landscape viewports instead of letting it run past the fold. */
+    max-height: calc(100vh - 72px);
+    max-height: calc(100dvh - 72px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -512,7 +521,7 @@ body {
     z-index: 12;
     display: grid;
     pointer-events: none;
-    font-size: clamp(0.5rem, 1.3vmin, 0.8rem);
+    font-size: clamp(0.625rem, 1.3vmin, 0.8rem);
     font-weight: 700;
     line-height: 1;
     background: none;
@@ -710,7 +719,7 @@ body {
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: clamp(0.55rem, 1.8vw, 0.8rem);
+    font-size: clamp(0.625rem, 1.8vw, 0.8rem);
     font-weight: 800;
     color: #fff;
     border: 1.5px solid #fff;
@@ -813,6 +822,7 @@ body {
     background: rgba(255, 255, 255, 0.05);
     border: 1px solid var(--border-color);
     color: var(--text-secondary);
+    min-height: 44px;
     padding: 8px 12px;
     border-radius: var(--radius-sm);
     font-size: 0.85rem;
@@ -1004,6 +1014,11 @@ body {
     font-size: 1.6rem;
     color: var(--text-secondary);
     cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
 }
 
 .modal-close:hover {
@@ -1097,7 +1112,9 @@ body {
     cursor: pointer;
     font-size: 0.75rem;
     text-decoration: underline;
-    padding: 0;
+    /* Inline action links: keep them compact but give a tap area above the
+       WCAG 2.5.8 minimum of 24x24 CSS px. */
+    padding: 4px 0;
     transition: color 0.15s ease;
 }
 
@@ -1670,6 +1687,20 @@ body {
     100% { transform: translateY(-10px); }
 }
 
+/* Respect the OS "reduce motion" setting: keep state changes, drop the
+   animation/transition timing. Geometry is untouched, so the board layout and
+   the landscape branches below are not affected. */
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+    }
+}
+
 /* ==========================================================================
    Responsive Adaptations
    ========================================================================== */
@@ -1857,7 +1888,7 @@ body {
     .mini-piece-card .suit-badge {
         width: 11px;
         height: 11px;
-        font-size: 0.52rem;
+        font-size: 0.625rem;
         line-height: 11px;
         bottom: -2px;
         right: -2px;
@@ -1976,9 +2007,25 @@ body {
     .promotion-option-btn .suit-badge {
         width: 13px;
         height: 13px;
-        font-size: 0.58rem;
+        font-size: 0.625rem;
         bottom: 2px;
         right: 2px;
+    }
+}
+
+/* Phone portrait: mirror the board in the stacked order — the opponent's card
+   goes above the board and the local player's card stays below it. Without
+   this, both cards queued up after the board and read as one anonymous list
+   (§17). Landscape and the tablet stacked range keep the board first (§12.10):
+   there the card is 240 px tall and would push the board 180 px past the
+   fold, while on phones the compact card is 160 px. */
+@media (max-width: 640px) and (orientation: portrait) {
+    #topPlayerCard {
+        order: 1;
+    }
+
+    .board-wrapper {
+        order: 2;
     }
 }
 
@@ -2031,7 +2078,7 @@ body {
     }
 
     .diff-desc {
-        font-size: 0.55rem;
+        font-size: 0.625rem;
     }
 
     /* History table */
@@ -2105,8 +2152,8 @@ body {
     }
 
     .game-menu-btn {
-        width: 38px;
-        height: 38px;
+        width: 44px;
+        height: 44px;
         font-size: 1.2rem;
     }
 
@@ -2246,7 +2293,7 @@ body {
     .mini-piece-card .suit-badge {
         width: 10px !important;
         height: 10px !important;
-        font-size: 0.5rem !important;
+        font-size: 0.625rem !important;
         line-height: 10px !important;
         bottom: -2px !important;
         right: -2px !important;
@@ -2257,7 +2304,7 @@ body {
     }
 
     .captures-title {
-        font-size: 0.6rem !important;
+        font-size: 0.625rem !important;
         margin-bottom: 1px !important;
     }
 
@@ -2292,6 +2339,11 @@ body {
     .mode-buttons {
         gap: 3px !important;
         flex-direction: row !important;
+        /* Buttons cannot shrink below their label width (min-content), so in
+           the narrow landscape right column they used to run past the card and
+           were clipped by the sidebar's overflow-x: hidden. Wrapping keeps
+           every button inside the card instead of replacing the whole row. */
+        flex-wrap: wrap;
     }
 
     .mode-btn {
@@ -2386,7 +2438,7 @@ body {
     .promotion-option-btn .suit-badge {
         width: 10px !important;
         height: 10px !important;
-        font-size: 0.5rem !important;
+        font-size: 0.625rem !important;
         line-height: 10px !important;
     }
 
@@ -2415,7 +2467,7 @@ body {
     }
 
     .diff-desc {
-        font-size: 0.55rem !important;
+        font-size: 0.625rem !important;
     }
 }
 
@@ -2437,6 +2489,19 @@ body {
 
     .history-table-container {
         max-height: 50px !important;
+    }
+}
+
+/* Narrow landscape right column: on one row the four mode buttons need ~276 px
+   of inner card width (267 px of min-content labels + 9 px of gaps), and the
+   natural wrap otherwise leaves a ragged 3 + 1 row with one oversized button.
+   Below 1080 px the card is narrower than that, so two equal columns keep all
+   four buttons the same width. Under 680 px the natural wrap already gives
+   2 + 2 — a 50 % basis there would be smaller than the longest label
+   ("Обучение", 79 px) and split the row into 2 + 1 + 1. */
+@media (orientation: landscape) and (max-height: 560px) and (min-width: 680px) and (max-width: 1079px) {
+    .mode-btn {
+        flex: 1 1 calc(50% - 2px);
     }
 }
 
