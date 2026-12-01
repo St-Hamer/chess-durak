@@ -34,6 +34,10 @@
 
     --board-container-max: 620px;
 
+    /* Every scrollbar uses the review move-list accent. */
+    --scrollbar-thumb: rgba(251, 191, 36, 0.85);
+    --scrollbar-track: rgba(255, 255, 255, 0.06);
+
     /* Vertical space reserved for the stacked cards around the board. Used by
        the board width formula so the reserve is the same on both sides of every
        breakpoint: a reserve that jumps at a threshold makes the board shrink
@@ -48,6 +52,8 @@
     user-select: none;
     -webkit-user-select: none;
     -webkit-tap-highlight-color: transparent;
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
 
 body {
@@ -931,6 +937,28 @@ body {
 
 .history-table tr:hover {
     background: rgba(255, 255, 255, 0.05);
+}
+
+/* Ply cells are real buttons: click and keyboard (Enter/Space) both open the
+   review at that position. 24 px is the WCAG 2.5.8 AA minimum used for
+   inline table actions; the 44 px rule applies to the review dock itself. */
+.history-table .history-ply {
+    display: block;
+    width: 100%;
+    min-height: 24px;
+    padding: 2px 0;
+    background: none;
+    border: 0;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.history-table .history-ply:focus-visible {
+    outline: 2px solid #fbbf24;
+    outline-offset: 2px;
+    border-radius: 4px;
 }
 
 /* ==========================================================================
@@ -2521,3 +2549,758 @@ body {
 .btn-icon {
     display: inline;
 }
+
+/* The `hidden` attribute must win over component display rules such as
+   `.btn { display: inline-flex }`. Without this reset, hidden buttons
+   (review resume, unavailable "Разобрать партию") stay visible. */
+[hidden] {
+    display: none !important;
+}
+
+/* ==========================================================================
+   Post-game review (spec game-review-spec.md, §4)
+   All targets are >= 44 px, body text stays >= 10 px, no !important: the
+   review UI must not change the board geometry fixed by §12 and §16.
+   ========================================================================== */
+.review-arrow {
+    position: absolute;
+    inset: var(--frame-pad);
+    width: auto;
+    height: auto;
+    pointer-events: none;
+    z-index: 14;
+    overflow: visible;
+}
+
+.review-arrow[hidden] {
+    display: none;
+}
+
+.review-arrow line[hidden] {
+    display: none;
+}
+
+.review-arrow-played {
+    stroke: #4ade80;
+}
+
+.review-arrow-best {
+    stroke: #fbbf24;
+}
+
+.review-mode .square.review-played-from,
+.review-mode .square.review-played-to {
+    background-color: rgba(74, 222, 128, 0.30);
+    box-shadow: inset 0 0 0 2px rgba(74, 222, 128, 0.9);
+}
+
+.review-mode .square.review-best-from,
+.review-mode .square.review-best-to {
+    outline: 2px dashed #fbbf24;
+    outline-offset: -4px;
+}
+
+.review-mode .square {
+    cursor: default;
+}
+
+.review-mode .mode-card,
+.review-mode .history-card,
+.review-mode .tutorial-card {
+    display: none;
+}
+
+.review-dock {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 0;
+    max-height: calc(100vh - 40px);
+    max-height: calc(100dvh - 40px);
+    padding: 14px;
+    /* The sheet keeps a fixed exit action at the bottom: only the body
+       scrolls, so «Выйти» stays reachable on capped phone sheets. */
+    overflow: hidden;
+    overscroll-behavior: contain;
+}
+
+.review-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+}
+
+.review-mode .review-dock {
+    display: flex;
+}
+
+.review-dock[hidden] {
+    display: none;
+}
+
+.review-head {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+}
+
+.review-head .panel-title {
+    margin: 0;
+    /* On very narrow docks the title must wrap instead of widening the
+       panel and creating horizontal scroll. */
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.review-exit {
+    min-width: 44px;
+    min-height: 44px;
+    /* The label must not be squeezed under its text: the title wraps
+       instead (narrow landscape docks). */
+    flex: 0 0 auto;
+    /* §17.12: the exit action sits at the bottom, under the move legend,
+       centred like the dock title. */
+    align-self: center;
+}
+
+.review-result {
+    margin: 0;
+    color: var(--text-gold);
+    font-size: 0.8125rem;
+    line-height: 1.35;
+}
+
+.review-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    /* The tooltip is positioned against the toolbar, not the small label
+       group: this keeps it inside the dock on narrow landscape layouts. */
+    position: relative;
+}
+
+.review-count {
+    font-size: 0.8125rem;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+
+.review-timeline {
+    flex: 1 1 auto;
+    min-height: 92px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-right: 2px;
+}
+
+.review-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 44px;
+    padding: 4px 8px;
+    background: transparent;
+    border: 0;
+    border-radius: 8px;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 0.8125rem;
+    line-height: 1.2;
+    text-align: left;
+    cursor: pointer;
+}
+
+.review-row:hover {
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.review-row.current {
+    background: rgba(245, 158, 11, 0.18);
+    color: #fde68a;
+}
+
+.review-row-num {
+    flex: 0 0 auto;
+    min-width: 2.6em;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+
+/* Compact side marker in the move list (§17.15): white = light chip with
+   dark text, black = dark chip with a light outline, so it does not blend
+   with the colour-coded quality badge on the right. */
+.review-side {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.25em;
+    height: 1.25em;
+    padding: 0 0.2em;
+    border-radius: 4px;
+    font-size: 0.6875rem;
+    font-weight: 800;
+    line-height: 1;
+}
+
+.review-side-white {
+    background: #f8fafc;
+    color: #1f2937;
+}
+
+.review-side-black {
+    background: #111827;
+    color: #f8fafc;
+    box-shadow: inset 0 0 0 1px rgba(248, 250, 252, 0.35);
+}
+
+.review-row-move {
+    flex: 1 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.review-row-event {
+    color: #c4b5fd;
+    font-style: italic;
+}
+
+.review-row-event .review-row-move {
+    white-space: normal;
+}
+
+.review-row-final {
+    color: #fcd34d;
+    font-weight: 600;
+}
+
+.review-row-start {
+    color: var(--text-secondary);
+    font-style: italic;
+}
+
+.review-row-final .review-row-move {
+    white-space: normal;
+}
+
+.review-row-start .review-row-move {
+    white-space: normal;
+}
+
+.review-badge {
+    flex: 0 0 auto;
+    min-width: 1.9em;
+    text-align: center;
+    font-size: 0.75rem;
+    font-weight: 800;
+    color: var(--text-secondary);
+}
+
+.badge-none {
+    min-width: 1.9em;
+}
+
+.badge-best { color: #fbbf24; }
+.badge-good { color: #4ade80; }
+.badge-inaccuracy { color: #facc15; }
+.badge-mistake { color: #fb923c; }
+.badge-blunder { color: #f43f5e; }
+.badge-mate,
+.badge-mate-in,
+.badge-missed-mate,
+.badge-mated { color: #a78bfa; }
+.badge-pending { color: var(--text-secondary); }
+.badge-error { color: #f43f5e; }
+
+.review-nav {
+    display: flex;
+    gap: 4px;
+    justify-content: space-between;
+    flex-wrap: wrap;
+}
+
+.review-nav-btn {
+    flex: 1 1 44px;
+    min-width: 44px;
+    height: 44px;
+    border-radius: 8px;
+    border: 1px solid var(--border-color);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-primary);
+    font-size: 1rem;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.review-nav-btn:hover {
+    border-color: var(--border-gold);
+}
+
+.review-row:focus-visible,
+.review-nav-btn:focus-visible,
+.review-retry:focus-visible {
+    outline: 2px solid #fbbf24;
+    outline-offset: 2px;
+}
+
+.review-current {
+    border-top: 1px solid var(--border-color);
+    padding-top: 8px;
+    font-size: 0.8125rem;
+    line-height: 1.45;
+}
+
+.review-current-title {
+    margin: 0 0 4px;
+    color: var(--text-gold);
+    font-weight: 700;
+}
+
+.review-current-line {
+    margin: 0 0 2px;
+}
+
+.review-current-note {
+    margin: 4px 0 0;
+    color: var(--text-secondary);
+    font-size: 0.75rem;
+}
+
+.review-legend {
+    color: var(--text-secondary);
+}
+
+.review-arrow-key {
+    font-weight: 600;
+    padding-bottom: 1px;
+}
+
+.review-legend-played.review-arrow-key {
+    border-bottom: 2px solid #4ade80;
+}
+
+.review-legend-best.review-arrow-key {
+    border-bottom: 2px dashed #fbbf24;
+}
+
+.review-legend-played {
+    color: #4ade80;
+    font-weight: 600;
+}
+
+.review-legend-best {
+    color: #fbbf24;
+    font-weight: 600;
+}
+
+.review-retry {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 6px;
+    margin-left: 4px;
+}
+
+.review-retro {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 44px;
+    font-size: 0.8125rem;
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+
+.review-retro input {
+    /* 44x44 hit area with an 18x18 visual box: the negative inline margins
+       keep the label layout unchanged while the target meets the 44px rule. */
+    appearance: none;
+    -webkit-appearance: none;
+    position: relative;
+    flex: 0 0 auto;
+    width: 44px;
+    height: 44px;
+    margin: 0 -13px;
+    background: transparent;
+    cursor: pointer;
+}
+
+.review-retro input::before {
+    content: '';
+    position: absolute;
+    inset: 13px;
+    box-sizing: border-box;
+    border: 2px solid var(--border-color);
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.04);
+}
+
+.review-retro input::after {
+    content: '✓';
+    position: absolute;
+    inset: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.75rem;
+    font-weight: 800;
+    line-height: 1;
+    color: #f59e0b;
+    opacity: 0;
+}
+
+.review-retro input:checked::before {
+    border-color: #f59e0b;
+}
+
+.review-retro input:checked::after {
+    opacity: 1;
+}
+
+.review-retro input:focus-visible {
+    outline: 2px solid #fbbf24;
+    outline-offset: -10px;
+    border-radius: 6px;
+}
+
+/* Пояснение к переключателю: тултип открывается наведением на группу и
+   фокусом на чекбоксе (:focus-within), поэтому работает и с клавиатуры.
+   Он абсолютный и не занимает места в доке. */
+.review-retro-wrap {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+}
+
+.review-tooltip {
+    position: absolute;
+    top: 100%;
+    right: 0;
+    z-index: 30;
+    width: 240px;
+    max-width: 100%;
+    padding: 10px 12px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+    color: var(--text-primary);
+    font-size: 0.75rem;
+    line-height: 1.45;
+    text-align: left;
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(-4px);
+    transition: opacity 0.15s ease, transform 0.15s ease, visibility 0.15s ease;
+    pointer-events: none;
+}
+
+.review-retro-wrap:hover .review-tooltip,
+.review-retro-wrap:focus-within .review-tooltip {
+    opacity: 1;
+    visibility: visible;
+    transform: translateY(0);
+}
+
+.review-progress-card {
+    max-width: 440px;
+    width: 100%;
+    text-align: center;
+}
+
+.review-progress-card h2 {
+    margin-bottom: 10px;
+}
+
+.review-progress-text {
+    margin: 0 0 8px;
+    font-size: 0.9375rem;
+}
+
+.review-progress-track {
+    height: 10px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    overflow: hidden;
+    margin: 10px 0 12px;
+}
+
+.review-progress-bar {
+    height: 100%;
+    width: 0;
+    border-radius: inherit;
+    background: linear-gradient(90deg, #f59e0b, #fbbf24);
+    transition: width 0.2s ease;
+}
+
+.review-eta {
+    margin: 0 0 14px;
+    color: var(--text-secondary);
+    font-size: 0.8125rem;
+}
+
+/* Wider right column on desktop: 320 px for the dock (spec §4.6). The board
+   is limited by both the column width and the viewport height, so it stays
+   square; the landscape branch keeps its own grid because it uses !important. */
+.review-mode .game-layout {
+    grid-template-columns: 280px 1fr 320px;
+}
+
+/* On a tall dock the move timeline is the only scroller (spec §4.3), so
+   the body never shows a second bar for a sub-pixel overflow. Capped
+   sheets keep their own scroll for the card and navigation. This block
+   must stay after `.review-timeline` so it wins the cascade. */
+@media (min-width: 1081px) and (min-height: 561px) {
+    .review-body {
+        overflow-y: visible;
+    }
+}
+
+@media (max-width: 1080px) {
+    .review-mode .review-dock {
+        order: 5;
+        width: 100%;
+        max-width: var(--board-container-max);
+        margin-inline: auto;
+        max-height: 40vh;
+        max-height: 40dvh;
+    }
+}
+
+@media (max-width: 640px) and (orientation: portrait) {
+    .review-mode .review-dock {
+        order: 8;
+        max-height: 42vh;
+        max-height: 42dvh;
+    }
+}
+
+/* §17.16: portrait phones become a single-screen review — board + dock, no
+   player cards or bank. Short screens use a horizontal chip strip, tall ones
+   keep the vertical list (override below). Landscape is a separate stage. */
+@media (max-width: 640px) and (orientation: portrait) {
+    .review-mode .app-container {
+        height: 100vh;
+        height: 100dvh;
+        min-height: 0;
+        overflow: hidden;
+    }
+
+    .review-mode .game-layout {
+        flex: 1 1 0;
+        min-height: 0;
+    }
+
+    .review-mode #topPlayerCard,
+    .review-mode #bottomPlayerCard,
+    .review-mode .deck-visual {
+        display: none;
+    }
+
+    .review-mode .board-container {
+        width: min(100%, calc(100vh - 344px));
+        width: min(100%, calc(100dvh - 344px));
+    }
+
+    /* §17.16.10: the floating menu sat over h8; move it into the free
+       bottom-left corner of the dock row and open the panel upwards. */
+    .review-mode .game-menu {
+        top: auto;
+        right: auto;
+        left: 18px;
+        bottom: 18px;
+    }
+
+    .review-mode .game-menu-panel {
+        top: auto;
+        right: auto;
+        bottom: calc(100% + 8px);
+        left: 0;
+    }
+
+    .review-mode .review-dock {
+        order: 2;
+        flex: 1 1 auto;
+        min-height: 0;
+        max-height: none;
+        padding: 10px;
+        gap: 6px;
+    }
+
+    .review-mode .review-dock .review-head {
+        display: none;
+    }
+
+    .review-mode .review-dock .review-body {
+        gap: 6px;
+        overflow-x: hidden;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+    }
+
+    .review-mode .review-dock .review-result {
+        order: 1;
+        flex: 0 0 auto;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .review-mode .review-dock .review-toolbar {
+        order: 2;
+        flex: 0 0 auto;
+    }
+
+    .review-mode .review-dock .review-current {
+        order: 3;
+        flex: 0 0 auto;
+        padding-top: 6px;
+        font-size: 0.75rem;
+        line-height: 1.25;
+    }
+
+    .review-mode .review-dock .review-timeline {
+        order: 4;
+    }
+
+    .review-mode .review-dock .review-nav {
+        order: 5;
+        flex: 0 0 auto;
+    }
+
+    .review-mode .review-dock #reviewResumeBtn {
+        order: 6;
+        flex: 0 0 auto;
+        position: sticky;
+        bottom: 0;
+        z-index: 2;
+    }
+
+    .review-mode .review-dock .review-current-note {
+        display: none;
+    }
+
+    /* Short portrait screens: one strip of chips, scrolled sideways. */
+    .review-mode .review-timeline {
+        flex: 0 0 48px;
+        min-height: 48px;
+        flex-direction: row;
+        align-items: stretch;
+        gap: 4px;
+        padding: 0;
+        overflow-x: auto;
+        overflow-y: hidden;
+        touch-action: pan-x;
+        overscroll-behavior-x: contain;
+    }
+
+    .review-mode .review-timeline .review-row {
+        flex: 0 0 auto;
+        width: auto;
+        min-height: 44px;
+    }
+
+    .review-mode .review-timeline .review-row-move {
+        flex: 0 0 auto;
+        overflow: visible;
+        text-overflow: clip;
+    }
+}
+
+/* A 48px strip leaves only 4px for a 44px chip, so the horizontal bar must
+   not take layout space; touch and wheel scrolling still work. The vertical
+   list keeps its scrollbar. */
+@media (max-width: 640px) and (orientation: portrait) and (max-height: 759px) {
+    .review-mode .review-timeline {
+        scrollbar-width: none;
+    }
+
+    .review-mode .review-timeline::-webkit-scrollbar {
+        display: none;
+    }
+}
+
+/* Tall portrait screens keep the vertical list (4 rows at 390×844). */
+@media (max-width: 640px) and (orientation: portrait) and (min-height: 760px) {
+    .review-mode .board-container {
+        width: min(100%, calc(100vh - 388px));
+        width: min(100%, calc(100dvh - 388px));
+    }
+
+    .review-mode .review-timeline {
+        flex: 1 1 0;
+        min-height: 92px;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 2px;
+        padding: 0 2px 0 0;
+        overflow-x: hidden;
+        overflow-y: auto;
+        touch-action: pan-y;
+        overscroll-behavior-y: contain;
+    }
+
+    .review-mode .review-timeline .review-row {
+        width: 100%;
+        min-height: 44px;
+    }
+
+    .review-mode .review-timeline .review-row-move {
+        flex: 1 1 auto;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+}
+
+@media (orientation: landscape) and (max-height: 560px) {
+    .review-mode .sidebar.right-sidebar {
+        gap: 2px;
+    }
+
+    .review-mode .review-dock {
+        flex: 1 1 auto;
+        max-height: none;
+        padding: 8px;
+        gap: 6px;
+        overflow: hidden;
+    }
+
+    .review-dock .review-head .panel-title {
+        font-size: 0.8125rem;
+    }
+
+    .review-dock .review-exit {
+        min-height: 44px;
+    }
+
+    .review-dock .review-nav-btn {
+        height: 44px;
+    }
+
+    .review-dock .review-row {
+        min-height: 44px;
+        font-size: 0.75rem;
+    }
+
+    .review-dock .review-result,
+    .review-dock .review-current {
+        font-size: 0.75rem;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .review-progress-bar {
+        transition: none;
+    }
+}
+

@@ -130,6 +130,20 @@
                     <!-- Chess Board Grid -->
                     <div class="chess-board" id="chessBoard"></div>
 
+                    <!-- Review arrows: played move (green, solid) and best move (amber, dashed) -->
+                    <svg class="review-arrow" id="reviewArrowSvg" viewBox="0 0 8 8" preserveAspectRatio="none" aria-hidden="true" hidden>
+                        <defs>
+                            <marker id="reviewArrowHeadPlayed" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="3" markerHeight="3" orient="auto-start-reverse">
+                                <path d="M 0 0 L 10 5 L 0 10 z" fill="#4ade80"></path>
+                            </marker>
+                            <marker id="reviewArrowHeadBest" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="3" markerHeight="3" orient="auto-start-reverse">
+                                <path d="M 0 0 L 10 5 L 0 10 z" fill="#fbbf24"></path>
+                            </marker>
+                        </defs>
+                        <line class="review-arrow-played" id="reviewArrowPlayedLine" x1="0" y1="0" x2="1" y2="1" stroke="#4ade80" stroke-width="0.09" stroke-linecap="round" marker-end="url(#reviewArrowHeadPlayed)" hidden></line>
+                        <line class="review-arrow-best" id="reviewArrowBestLine" x1="0" y1="0" x2="1" y2="1" stroke="#fbbf24" stroke-width="0.09" stroke-linecap="round" stroke-dasharray="0.18 0.12" marker-end="url(#reviewArrowHeadBest)" hidden></line>
+                    </svg>
+
                     <!-- Right Ranks Coordinates (8..1) -->
                     <div class="coord-ranks coord-ranks-right" id="ranksRight">
                         <span>8</span><span>7</span><span>6</span><span>5</span><span>4</span><span>3</span><span>2</span><span>1</span>
@@ -151,6 +165,35 @@
 
             <!-- Right Column: Settings, Log & Info -->
             <aside class="sidebar right-sidebar">
+                <!-- Post-game review dock (hidden outside review mode) -->
+                <aside class="panel-card review-dock" id="reviewDock" hidden aria-label="Разбор партии">
+                    <div class="review-head">
+                        <h3 class="panel-title">Разбор партии</h3>
+                    </div>
+                    <div class="review-body">
+                        <p class="review-result" id="reviewResult"></p>
+                        <div class="review-toolbar">
+                            <span class="review-count" id="reviewCounter">0 / 0</span>
+                            <div class="review-retro-wrap">
+                                <label class="review-retro">
+                                    <input type="checkbox" id="reviewRetroToggle" aria-describedby="reviewRetroHint" title="Учитывать реальный порядок колоды при оценке ходов"> Ретроспектива
+                                </label>
+                                <span class="review-tooltip" id="reviewRetroHint" role="tooltip">Ретроспектива учитывает реальный порядок колоды: движок «знает» будущие карты, поэтому оценка показывает, как ход выглядел задним числом. По умолчанию — честная оценка без подглядывания.</span>
+                            </div>
+                        </div>
+                        <div class="review-timeline" id="reviewTimeline"></div>
+                        <div class="review-nav">
+                            <button type="button" class="review-nav-btn" id="reviewFirstBtn" aria-label="В начало партии">⏮</button>
+                            <button type="button" class="review-nav-btn" id="reviewPrevBtn" aria-label="Предыдущий полуход">◀</button>
+                            <button type="button" class="review-nav-btn" id="reviewNextBtn" aria-label="Следующий полуход">▶</button>
+                            <button type="button" class="review-nav-btn" id="reviewLastBtn" aria-label="В конец партии">⏭</button>
+                        </div>
+                        <div class="review-current" id="reviewCurrent" aria-live="polite"></div>
+                        <button type="button" class="btn btn-secondary btn-sm" id="reviewResumeBtn" hidden>Продолжить анализ</button>
+                    </div>
+                    <button type="button" class="btn btn-secondary btn-sm review-exit" id="reviewExitBtn">Выйти</button>
+                </aside>
+
                 <!-- Game Mode Selector -->
                 <div class="panel-card mode-card">
                     <h3 class="panel-title">Режим игры</h3>
@@ -552,9 +595,22 @@
                 <h2 id="victoryTitle">Мат! Победа Белых</h2>
                 <p id="victoryDesc">Партия успешно завершена.</p>
                 <div class="victory-actions">
-                    <button class="btn btn-secondary" id="viewBoardBtn">🔍 Посмотреть доску</button>
+                    <button class="btn btn-secondary" id="viewBoardBtn">🔍 Разобрать партию</button>
                     <button class="btn btn-primary" id="playAgainBtn">✨ Сыграть снова</button>
                 </div>
+            </div>
+        </div>
+
+        <!-- Post-game analysis progress -->
+        <div class="modal-overlay" id="reviewProgressModal" role="dialog" aria-modal="true" aria-labelledby="reviewProgressTitle" aria-describedby="reviewProgressText" aria-hidden="true" inert>
+            <div class="modal-card review-progress-card">
+                <h2 id="reviewProgressTitle">Анализ партии</h2>
+                <p class="review-progress-text" id="reviewProgressText">Ходы игрока: 0 / 0</p>
+                <div class="review-progress-track">
+                    <div class="review-progress-bar" id="reviewProgressBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+                </div>
+                <p class="review-eta" id="reviewEta">≈ 1 минута</p>
+                <button type="button" class="btn btn-secondary" id="reviewCancelBtn">Отмена</button>
             </div>
         </div>
 

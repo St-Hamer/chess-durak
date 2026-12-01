@@ -2165,6 +2165,11 @@ class GameEngine extends GameState {
             piece: core.movingPiece,
             captured: capturedPiece,
             notation: moveNotation,
+            // The actual promotion result (type + suit), needed by the review
+            // screen to match the played move with an analysed root move.
+            promotionChoice: isPromotion
+                ? { type: core.movingPiece.type, suit: core.movingPiece.suit || null }
+                : null,
             spawnEvents: [...core.spawnEvents]
         };
 
@@ -2361,6 +2366,7 @@ class ChessDurakAI {
         this._searchNodes = 0;
         this._maxPly = 0;
         this.searchAborted = false;
+        this._shouldStop = null;
         this.isHard = false;
         this.useTT = true;
         this.rand = Math.random;
@@ -2384,11 +2390,24 @@ class ChessDurakAI {
      * Optional `options`:
      * - `rand`: RNG function used for medium noise (default Math.random);
      * - `seed`: seed for the fair-bank shuffle (default random);
-     * - `fairBank`: set to false to restore the old "see the deck" behaviour.
+     * - `fairBank`: set to false to restore the old "see the deck" behaviour;
+     * - `state`: analyze this GameState instead of `this.engine` (the object
+     *   must provide `cloneState()`, i.e. be a GameState);
+     * - `maxDepth`, `softMs`, `hardMs`: per-call search budget overrides;
+     * - `collectScores`: also return the exact score of every root move of the
+     *   last completed iteration (disables root alpha pruning);
+     * - `shouldStop`: external cancellation callback, checked between root
+     *   moves and inside `timeUp()`.
      */
     async findBestMove(color, difficulty = 'medium', options = {}) {
         const rand = typeof options.rand === 'function' ? options.rand : Math.random;
-        const root = this.engine.cloneState();
+        // The analysis screen searches historical snapshots: `state` replaces
+        // the live engine as the root position and as the promotion-notation
+        // source, everything else is unchanged.
+        const source = options.state && typeof options.state.cloneState === 'function'
+            ? options.state
+            : this.engine;
+        const root = source.cloneState();
         const legalMoves = GameRules.getAllLegalMoves(root.board, color);
         if (legalMoves.length === 0) return null;
 
@@ -2406,7 +2425,7 @@ class ChessDurakAI {
                 chosenMove = legalMoves[Math.floor(rand() * legalMoves.length)];
             }
             if (chosenMove) {
-                chosenMove.promotionChoice = this.getPromotionChoice(this.engine, chosenMove, color);
+                chosenMove.promotionChoice = this.getPromotionChoice(source, chosenMove, color);
             }
             return chosenMove;
         }
@@ -2422,8 +2441,16 @@ class ChessDurakAI {
             ? Math.max(1, Math.trunc(options.maxDepth))
             : (isHard ? 4 : 3);
         const maxDepth = requestedDepth;
-        const softMs = isHard ? 1500 : 800;
-        const hardMs = isHard ? 2000 : 800;
+        const softMs = Number.isFinite(options.softMs)
+            ? Math.max(1, options.softMs)
+            : (isHard ? 1500 : 800);
+        const hardMs = Number.isFinite(options.hardMs)
+            ? Math.max(softMs, options.hardMs)
+            : (isHard ? 2000 : 800);
+        const collectScores = options.collectScores === true;
+        this._shouldStop = typeof options.shouldStop === 'function'
+            ? options.shouldStop
+            : null;
         const start = Date.now();
 
         this.softDeadline = start + softMs;
@@ -2447,6 +2474,7 @@ class ChessDurakAI {
         let bestScore = -Infinity;
         let depthCompleted = 0;
         let previousIterationMs = 0;
+        let completedScores = null;
 
         // Iterative deepening: only a fully completed depth may replace the
         // best move. A depth that ran out of time inside minimax is discarded,
@@ -2478,6 +2506,12 @@ class ChessDurakAI {
                     break;
                 }
 
+                if (this._shouldStop && this._shouldStop()) {
+                    this.searchAborted = true;
+                    completed = false;
+                    break;
+                }
+
                 await this.yieldToEventLoop();
 
                 if (Date.now() >= this.searchDeadline) {
@@ -2502,16 +2536,22 @@ class ChessDurakAI {
                 } else if (state.status === 'stalemate' || state.status === 'repetition') {
                     score = 0;
                 } else {
-                    // Check and promotion extensions also apply to the root
-                    // move, so a forcing line is not cut one ply early.
+                    // Only a promotion is extended at the root: every root
+                    // move must be searched at the same depth, otherwise the
+                    // collected scores (game review) are not comparable
+                    // (§17.14 / §18 ai-strengthening).
                     let rootExtension = 0;
-                    if (core.opponentInCheck) rootExtension++;
                     if (core.isPromotion) rootExtension++;
+
+                    // `collectScores` needs independent, equally deep root
+                    // scores: a shared TT lets earlier moves prime later ones.
+                    if (collectScores) this.tt = new Map();
 
                     // Root is maximizing: the best score so far is a valid
                     // alpha bound for the remaining moves.
                     score = this.minimax(
-                        state, depth - 1 + rootExtension, iterationScore, Infinity,
+                        state, depth - 1 + rootExtension,
+                        collectScores ? -Infinity : iterationScore, Infinity,
                         color, state.turn, isHard, 1, core.opponentMoves, rootExtension
                     );
                 }
@@ -2536,6 +2576,17 @@ class ChessDurakAI {
                 depthCompleted = depth;
                 previousIterationMs = Date.now() - iterationStart;
 
+                // Exact per-move scores of the completed iteration. With root
+                // alpha pruning a non-best score is only an upper bound, so
+                // collectScores searches the root with a full window.
+                if (collectScores) {
+                    completedScores = [];
+                    for (const [move, moveScore] of scoreByMove) {
+                        completedScores.push({ move, score: moveScore });
+                    }
+                    completedScores.sort((a, b) => b.score - a.score);
+                }
+
                 // Search the most promising root moves first at the next depth.
                 orderedMoves.sort(
                     (a, b) => scoreByMove.get(b) - scoreByMove.get(a)
@@ -2552,7 +2603,7 @@ class ChessDurakAI {
 
         const finalMove = bestMove || orderedMoves[0] || legalMoves[0];
         if (finalMove) {
-            const promotionChoice = this.getPromotionChoice(this.engine, finalMove, color);
+            const promotionChoice = this.getPromotionChoice(source, finalMove, color);
             if (promotionChoice) finalMove.promotionChoice = promotionChoice;
         }
 
@@ -2566,6 +2617,22 @@ class ChessDurakAI {
             aborted: this.searchAborted
         };
 
+        if (!finalMove) return null;
+
+        // Metadata is opt-in: game callers (and the AI determinism tests) get
+        // exactly the same move object shape as before, while the review
+        // screen asks for stats/scores explicitly.
+        if (collectScores || options.withStats === true) {
+            finalMove.score = bestScore;
+            finalMove.depthReached = this.lastStats.depthReached;
+            finalMove.depthCompleted = depthCompleted;
+            finalMove.nodes = this._searchNodes;
+            finalMove.timeMs = this.lastStats.timeMs;
+            finalMove.aborted = this.searchAborted;
+        }
+        if (collectScores) finalMove.scores = completedScores || [];
+
+        this._shouldStop = null;
         return finalMove;
     }
 
@@ -2829,6 +2896,12 @@ class ChessDurakAI {
     timeUp() {
         if (!this.searchDeadline) return false;
         if (this.searchAborted) return true;
+        // External cancellation from the review screen. The callback is a
+        // trivial flag read, so calling it on every probe is cheap.
+        if (this._shouldStop && this._shouldStop()) {
+            this.searchAborted = true;
+            return true;
+        }
         this._nodes++;
         if ((this._nodes & 127) !== 0) return false;
         if (Date.now() >= this.searchDeadline) {
@@ -3240,15 +3313,9 @@ class ChessDurakAI {
         score += this.kingSafetyScore(board, myColor, myKing);
         score -= this.kingSafetyScore(board, opponentColor, oppKing);
 
-        // Checks bonus. In Chess Durak every piece can check the king, so the
-        // weight stays modest. The king positions are already known from the
-        // collection pass above, so no extra findKing() scan is needed.
-        if (oppKing && GameRules.isSquareAttackedBy(board, oppKing.r, oppKing.c, myColor)) {
-            score += 150;
-        }
-        if (myKing && GameRules.isSquareAttackedBy(board, myKing.r, myKing.c, opponentColor)) {
-            score -= 150;
-        }
+        // No flat `±150` for a check: Chess Durak has no material value for
+        // tempo, and quiescence already expands every check, so the bonus
+        // rarely reached a leaf. It only skewed the root ordering.
 
         if (!isHard) return score;
 
@@ -3374,6 +3441,1683 @@ class ChessDurakAI {
 }
 
 /**
+ * Chess Durak — post-game review.
+ *
+ * The module builds a compact, immutable copy of a finished game, analyses the
+ * selected half-moves with the existing `ChessDurakAI` and renders a review
+ * dock: a move timeline with quality badges, navigation and a best-move arrow.
+ *
+ * Everything is computed locally; nothing is persisted and no Web Worker is
+ * used, so the screen keeps working from `file://`.
+ */
+/** Hard limit of half-moves kept in a review session (spec §5.2). */
+const REVIEW_MAX_PLIES = 300;
+
+/** One exact analysis profile for every reviewed position (spec §6.2). */
+const REVIEW_PROFILE = Object.freeze({
+    maxDepth: 5,
+    softMs: 1500,
+    hardMs: 3000,
+    seed: 0x5EED
+});
+
+/** Quality badges (spec §4.3). Icons never rely on colour alone. */
+const REVIEW_BADGES = Object.freeze({
+    best: { key: 'best', icon: '★', label: 'Лучший ход' },
+    good: { key: 'good', icon: '✓', label: 'Хороший ход' },
+    inaccuracy: { key: 'inaccuracy', icon: '?!', label: 'Неточность' },
+    mistake: { key: 'mistake', icon: '?', label: 'Ошибка' },
+    blunder: { key: 'blunder', icon: '??', label: 'Грубая ошибка' },
+    mate: { key: 'mate', icon: '#', label: 'Мат' },
+    'mate-in': { key: 'mate-in', icon: '#', label: 'Мат в N' },
+    'missed-mate': { key: 'missed-mate', icon: '#', label: 'Упущен мат' },
+    mated: { key: 'mated', icon: '#', label: 'Мат соперника' },
+    pending: { key: 'pending', icon: '…', label: 'Анализ не готов' },
+    error: { key: 'error', icon: '—', label: 'Не удалось посчитать' }
+});
+
+const FILES = 'abcdefgh';
+
+/* ==========================================================================
+   Pure helpers (exported for tests/review-test.js)
+   ========================================================================== */
+
+function plural(n, one, few, many) {
+    const n10 = n % 10;
+    const n100 = n % 100;
+    if (n10 === 1 && n100 !== 11) return one;
+    if (n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14)) return few;
+    return many;
+}
+
+/** «3 полухода», «1 полуход», «5 полуходов» — the spec's Russian plural. */
+function pliesLabel(count) {
+    return `${count} ${plural(count, 'полуход', 'полухода', 'полуходов')}`;
+}
+
+/**
+ * Loss for the move card. Scores are stored in centipawns but displayed in
+ * pawns (matching `formatScore`), so «407 cp» becomes «4.07».
+ */
+function formatLoss(cp) {
+    if (!Number.isFinite(cp)) return '—';
+    if (cp >= MATE_THRESHOLD) return 'мат';
+    return (cp / 100).toFixed(2);
+}
+
+/**
+ * ETA in milliseconds: average of the last five measured moves times the
+ * remaining count. Before the first measurement 2.5 s/move is used — the
+ * measured average of a real review pass (2.5–3 s), not the optimistic 2 s.
+ */
+function estimateEta(durations, done, total) {
+    const remaining = Math.max(0, total - done);
+    if (remaining === 0) return 0;
+    if (!Array.isArray(durations) || durations.length === 0) {
+        return 2500 * remaining;
+    }
+    const sample = durations.slice(-Math.min(5, durations.length));
+    const avg = sample.reduce((sum, value) => sum + value, 0) / sample.length;
+    return Math.max(0, avg) * remaining;
+}
+
+/** Human ETA: seconds below 30, then five-second steps, then whole minutes. */
+function formatEta(ms) {
+    if (!Number.isFinite(ms)) return '';
+    const seconds = Math.max(1, Math.round(ms / 1000));
+    if (seconds < 30) {
+        return `Осталось примерно ${seconds} ${plural(seconds, 'секунда', 'секунды', 'секунд')}`;
+    }
+    const rounded = Math.max(30, Math.round(seconds / 5) * 5);
+    if (rounded < 60) {
+        return `Осталось примерно ${rounded} ${plural(rounded, 'секунда', 'секунды', 'секунд')}`;
+    }
+    const minutes = Math.max(1, Math.round(rounded / 60));
+    return `Осталось примерно ${minutes} ${plural(minutes, 'минута', 'минуты', 'минут')}`;
+}
+
+/**
+ * Half-moves to mate encoded in a mate score: `MATE − |score|` (§17.11).
+ * Returns `null` when the score is not a mate score at all.
+ */
+function mateDistance(score) {
+    if (!Number.isFinite(score) || Math.abs(score) < MATE_THRESHOLD) return null;
+    return Math.max(0, MATE - Math.abs(score));
+}
+
+/**
+ * Moves of the mating side until mate: `max(1, ceil(d / 2))` (§17.11).
+ * `0` when the score is not a mate score.
+ */
+function mateInMoves(score) {
+    const distance = mateDistance(score);
+    if (distance === null) return 0;
+    return Math.max(1, Math.ceil(distance / 2));
+}
+
+/** The `N` for «мат в N», or 0 when the base wording is shorter/clearer. */
+function mateMovesForLabel(score) {
+    const distance = mateDistance(score);
+    if (distance === null || distance <= 1 || distance > 20) return 0;
+    return Math.max(1, Math.ceil(distance / 2));
+}
+
+/**
+ * Maps a score loss to a badge. Mate scores bypass the centipawn thresholds
+ * and are split by distance: an immediate mate, a forced mate in N, a missed
+ * mate and the opponent's forced mate read differently (§17.11).
+ */
+function classifyReview(loss, bestScore, playedScore) {
+    const playedDistance = mateDistance(playedScore);
+    const bestDistance = mateDistance(bestScore);
+    // Positive mate score = the mover mates; a negative one means the
+    // opponent forces mate, which must never read as «Мат» (§17.11).
+    if (playedDistance !== null && playedScore > 0) {
+        return playedDistance <= 1 ? REVIEW_BADGES.mate : REVIEW_BADGES['mate-in'];
+    }
+    if (bestDistance !== null) {
+        return bestScore > 0 ? REVIEW_BADGES['missed-mate'] : REVIEW_BADGES.mated;
+    }
+    if (playedDistance !== null) return REVIEW_BADGES.mated;
+    if (!Number.isFinite(loss)) return REVIEW_BADGES.error;
+    if (loss <= 30) return REVIEW_BADGES.best;
+    if (loss <= 90) return REVIEW_BADGES.good;
+    if (loss <= 200) return REVIEW_BADGES.inaccuracy;
+    if (loss <= 500) return REVIEW_BADGES.mistake;
+    return REVIEW_BADGES.blunder;
+}
+
+/**
+ * Dynamic badge text stored in the analysis record (§17.11). The shared
+ * `REVIEW_BADGES` objects are frozen, so «Мат в 3» never mutates them.
+ */
+function badgeLabelFor(badge, bestScore, playedScore) {
+    const key = badge && badge.key ? badge.key : badge;
+    if (key === 'mate' || key === 'mate-in') {
+        const moves = mateMovesForLabel(playedScore);
+        return moves ? `Мат в ${moves}` : 'Мат';
+    }
+    if (key === 'missed-mate') {
+        const moves = mateMovesForLabel(bestScore);
+        return moves ? `Упущен мат в ${moves}` : 'Упущен мат';
+    }
+    if (key === 'mated') {
+        // The badge is also used when this very move allows the mate while
+        // the best move was safe (§17.11.8): then `bestScore` carries no
+        // distance and the played score must supply `N`.
+        const score = mateDistance(playedScore) !== null && playedScore < 0
+            ? playedScore
+            : bestScore;
+        const moves = mateMovesForLabel(score);
+        return moves ? `Мат соперника в ${moves}` : 'Мат соперника';
+    }
+    return REVIEW_BADGES[key] ? REVIEW_BADGES[key].label : '';
+}
+
+/** `+1.24`, `−0.40`, `мат`, `мат в 3`, `−мат в 3`. */
+function formatScore(cp) {
+    if (!Number.isFinite(cp)) return '—';
+    const distance = mateDistance(cp);
+    if (distance !== null) {
+        const base = cp > 0 ? 'мат' : '−мат';
+        const moves = mateMovesForLabel(cp);
+        return moves ? `${base} в ${moves}` : base;
+    }
+    const value = cp / 100;
+    const sign = value > 0 ? '+' : (value < 0 ? '−' : '');
+    return `${sign}${Math.abs(value).toFixed(2)}`;
+}
+
+/** Spelling of `+`/`#` for screen readers («шах»/«мат», not «плюс»/«решётка»). */
+function notationForAria(notation) {
+    const text = String(notation == null ? '' : notation);
+    if (text.endsWith('#')) return `${text.slice(0, -1)} мат`;
+    if (text.endsWith('+')) return `${text.slice(0, -1)} шах`;
+    return text;
+}
+
+/**
+ * Applies the played move once to a clone and reports the board outcome
+ * (§17.11). One cheap `applyMoveCore`; no extra search is started.
+ */
+function describeMoveOutcome(state, ply) {
+    const outcome = {
+        inCheckBefore: !!state &&
+            (state.status === 'check' || state.status === 'checkmate'),
+        givesCheck: false,
+        givesMate: false,
+        status: state ? state.status : null
+    };
+    if (!state || !ply || !ply.from || !ply.to) return outcome;
+    let after;
+    try {
+        after = state.cloneState();
+        after.applyMoveCore(
+            ply.from.r, ply.from.c,
+            ply.to.r, ply.to.c,
+            ply.promotionChoice || null,
+            { trackRepetition: false }
+        );
+    } catch (error) {
+        return outcome;
+    }
+    outcome.givesCheck = after.status === 'check' || after.status === 'checkmate';
+    outcome.givesMate = after.status === 'checkmate';
+    outcome.status = after.status;
+    return outcome;
+}
+
+/** Queen promotion when a pawn reaches its last rank (review uses Q only). */
+function promotionForMove(board, move, color) {
+    if (!board || typeof board.getPiece !== 'function' ||
+        !move || !move.from || !move.to) return null;
+    const piece = board.getPiece(move.from.r, move.from.c);
+    const promoRank = color === 'white' ? 0 : 7;
+    if (!piece || piece.type !== 'P' || move.to.r !== promoRank) return null;
+    return { type: 'Q', suit: piece.suit || null };
+}
+function sameSquare(a, b) {
+    return !!a && !!b && a.from && b.from &&
+        a.from.r === b.from.r && a.from.c === b.from.c &&
+        a.to.r === b.to.r && a.to.c === b.to.c;
+}
+function squareName(square) {
+    if (!square) return '??';
+    return `${FILES[square.c] || '?'}${8 - square.r}`;
+}
+
+/**
+ * Card notation for a move: `Q♠d8-e7`, a pawn keeps only its suit symbol,
+ * `x` marks a capture and a promotion is written as `=Q♠`. The shape matches
+ * the engine's `formatNotation`, so the played and the best lines read the
+ * same; the check/mate suffix is added by the caller.
+ */
+function moveLabel(board, move, promotionChoice = null) {
+    if (!move || !move.from || !move.to) return '—';
+    const readable = board && typeof board.getPiece === 'function';
+    const piece = readable ? board.getPiece(move.from.r, move.from.c) : null;
+    const type = piece && piece.type ? piece.type : 'P';
+    const suit = piece && piece.suit && SUITS[piece.suit]
+        ? SUITS[piece.suit].symbol
+        : '';
+    const captured = readable ? board.getPiece(move.to.r, move.to.c) : null;
+    let label = `${type === 'P' ? '' : type}${suit}` +
+        `${squareName(move.from)}${captured ? 'x' : '-'}${squareName(move.to)}`;
+    if (promotionChoice && promotionChoice.type) {
+        const promoType = promotionChoice.type === 'N' ? 'N' : promotionChoice.type;
+        const promoSuit = promotionChoice.suit && SUITS[promotionChoice.suit]
+            ? SUITS[promotionChoice.suit].symbol
+            : suit;
+        label += `=${promoType}${promoSuit}`;
+    }
+    return label;
+}
+
+function cloneConfig(config) {
+    if (!config) return null;
+    const copy = { ...config };
+    if (Array.isArray(config.suits)) copy.suits = [...config.suits];
+    if (Array.isArray(config.pieces)) copy.pieces = [...config.pieces];
+    return copy;
+}
+
+function clonePieces(list) {
+    return (list || []).map(piece => ({ ...piece }));
+}
+
+function cloneMove(move) {
+    if (!move) return null;
+    return {
+        ...move,
+        from: move.from ? { ...move.from } : null,
+        to: move.to ? { ...move.to } : null,
+        piece: move.piece ? { ...move.piece } : null,
+        captured: move.captured ? { ...move.captured } : null,
+        promotionChoice: move.promotionChoice ? { ...move.promotionChoice } : null,
+        spawnEvents: (move.spawnEvents || []).map(event => ({ ...event }))
+    };
+}
+
+/**
+ * Compact, independent copy of one position. Keeping the fields the engine
+ * needs (including delayed spawns, repetition history and the RNG) is required
+ * for an analysis that matches the real game.
+ */
+function compactSnapshot(state, gameConfig) {
+    if (!state) return null;
+    return {
+        board: state.board && typeof state.board.clone === 'function'
+            ? state.board.clone()
+            : state.board,
+        deck: [...(state.deck || [])],
+        whiteReserve: clonePieces(state.whiteReserve),
+        blackReserve: clonePieces(state.blackReserve),
+        capturedWhite: clonePieces(state.capturedWhite),
+        capturedBlack: clonePieces(state.capturedBlack),
+        delayedSpawns: (state.delayedSpawns || []).map(delayed => ({
+            piece: { ...delayed.piece },
+            player: delayed.player
+        })),
+        positionHistory: { ...(state.positionHistory || {}) },
+        turn: state.turn,
+        status: state.status,
+        winner: state.winner || null,
+        drawReason: state.drawReason || null,
+        lastMove: cloneMove(state.lastMove),
+        suitsResolved: !!state.suitsResolved,
+        suitsReset: !!state.suitsReset,
+        pendingSuitOffer: !!state.pendingSuitOffer,
+        gameConfig: cloneConfig(gameConfig !== undefined ? gameConfig : state.gameConfig),
+        rng: state.rng && typeof state.rng.clone === 'function'
+            ? state.rng.clone()
+            : (state.rng || null)
+    };
+}
+
+/** Turn a snapshot back into a real `GameState` the AI can clone and search. */
+function hydrateSnapshot(snapshot) {
+    if (!snapshot) return null;
+    const state = new GameState();
+    state.board = snapshot.board && typeof snapshot.board.clone === 'function'
+        ? snapshot.board.clone()
+        : snapshot.board;
+    state.deck = [...(snapshot.deck || [])];
+    state.whiteReserve = clonePieces(snapshot.whiteReserve);
+    state.blackReserve = clonePieces(snapshot.blackReserve);
+    state.capturedWhite = clonePieces(snapshot.capturedWhite);
+    state.capturedBlack = clonePieces(snapshot.capturedBlack);
+    state.delayedSpawns = (snapshot.delayedSpawns || []).map(delayed => ({
+        piece: { ...delayed.piece },
+        player: delayed.player
+    }));
+    state.spawnEvents = [];
+    state.positionHistory = { ...(snapshot.positionHistory || {}) };
+    state.turn = snapshot.turn;
+    state.status = snapshot.status;
+    state.winner = snapshot.winner || null;
+    state.drawReason = snapshot.drawReason || null;
+    state.suitsResolved = !!snapshot.suitsResolved;
+    state.suitsReset = !!snapshot.suitsReset;
+    state.pendingSuitOffer = !!snapshot.pendingSuitOffer;
+    state.gameConfig = cloneConfig(snapshot.gameConfig);
+    state.rng = snapshot.rng && typeof snapshot.rng.clone === 'function'
+        ? snapshot.rng.clone()
+        : (snapshot.rng || null);
+    state.lastMove = null;
+    return state;
+}
+
+/**
+ * Builds the review session from the finished engine.
+ *
+ * `states[i]` is the position **before** `plies[i]`; `states[0]` is the
+ * starting position. Only the last `REVIEW_MAX_PLIES` half-moves are kept.
+ */
+function buildSession(engine, options = {}) {
+    const history = engine.moveHistory || [];
+    const snapshots = engine.snapshots || [];
+    const offset = Math.max(0, history.length - REVIEW_MAX_PLIES);
+    const kept = history.slice(offset);
+    const config = engine.gameConfig || null;
+
+    const states = [];
+    for (let i = 0; i < kept.length; i++) {
+        const snapshot = snapshots[offset + i];
+        states.push(snapshot ? compactSnapshot(snapshot, config) : null);
+    }
+
+    const plies = kept.map((move, index) => {
+        const before = states[index];
+        const sourcePiece = before && before.board && move.from
+            ? before.board.getPiece(move.from.r, move.from.c)
+            : null;
+        const piece = sourcePiece || move.piece || null;
+        return {
+            index: offset + index + 1,
+            color: piece ? piece.color : (index % 2 === 0 ? 'white' : 'black'),
+            notation: move.notation,
+            from: move.from ? { ...move.from } : null,
+            to: move.to ? { ...move.to } : null,
+            piece: piece
+                ? { type: piece.type, color: piece.color, suit: piece.suit || null }
+                : { type: '?', color: null, suit: null },
+            captured: move.captured ? { ...move.captured } : null,
+            promotionChoice: move.promotionChoice ? { ...move.promotionChoice } : null,
+            spawnEvents: (move.spawnEvents || []).map(event => ({ ...event }))
+        };
+    });
+
+    const finalState = compactSnapshot(engine, config);
+
+    // Suit events are not part of moveHistory: they are detected from the
+    // `suitsReset` / `drawReason` transitions between consecutive snapshots.
+    const events = [];
+    const statesWithFinal = [...states, finalState];
+    for (let i = 0; i < kept.length; i++) {
+        const before = statesWithFinal[i];
+        const after = statesWithFinal[i + 1];
+        if (before && after && !before.suitsReset && after.suitsReset) {
+            events.push({
+                afterIndex: i,
+                kind: 'suitReset',
+                text: 'Отказ от ничьей по мастям — масти сброшены'
+            });
+        }
+    }
+    if (finalState && finalState.drawReason === 'suits_agreement') {
+        events.push({
+            afterIndex: Math.max(0, kept.length - 1),
+            kind: 'suitDrawAccepted',
+            text: 'Принята ничья по мастям — партия окончена'
+        });
+    }
+
+    const mode = options.mode === 'ai' ? 'ai' : 'hotseat';
+    const humanColor = mode === 'ai'
+        ? (options.humanColor === 'black' ? 'black' : 'white')
+        : null;
+
+    // Two independent caches: «честная» оценка (колода не подглядывает) и
+    // ретроспектива (учитывается реальный порядок колоды). `analysis` —
+    // указатель на активный режим; переключение не уничтожает второй кэш,
+    // поэтому отмена пересчёта возвращает готовый прежний разбор.
+    const analysisModes = {
+        honest: new Map(),
+        retro: new Map()
+    };
+
+    return {
+        version: 1,
+        createdAt: Date.now(),
+        mode,
+        humanColor,
+        result: {
+            winner: engine.winner || null,
+            reason: engine.drawReason || engine.status || null,
+            plies: history.length
+        },
+        config: cloneConfig(config),
+        plies,
+        states,
+        finalState,
+        events,
+        totalPlies: history.length,
+        truncated: offset,
+        retrospective: false,
+        analysisModes,
+        analysis: analysisModes.honest
+    };
+}
+
+/** One-line result for the dock header. */
+function describeResult(session) {
+    if (!session) return '';
+    const { winner, reason } = session.result;
+    if (winner === 'draw') {
+        if (reason === 'suits_agreement') return 'Ничья по мастям';
+        if (reason === 'stalemate') return 'Ничья: пат';
+        if (reason === 'repetition' || reason === 'agreement') return 'Ничья: повторение позиции';
+        return 'Ничья';
+    }
+    if (!winner) return 'Партия завершена';
+    const side = winner === 'white' ? 'Белые' : 'Чёрные';
+    return reason === 'checkmate' ? `Мат: ${side}` : `Победа: ${side}`;
+}
+
+/**
+ * The board position **after** half-move `index` (§17.12). `states[index]` is
+ * the position before the move, so the next recorded snapshot is the answer;
+ * the last move falls back to `finalState`. A missing snapshot is rebuilt with
+ * one cheap `applyMoveCore` instead of leaving a hole in the timeline.
+ */
+function stateAfterPly(session, index) {
+    if (!session || !Array.isArray(session.plies) || !session.plies[index]) return null;
+    const next = session.states ? session.states[index + 1] : null;
+    if (next) return next;
+    if (index >= session.plies.length - 1) return session.finalState;
+    const before = session.states ? session.states[index] : null;
+    if (!before) return session.finalState;
+    const ply = session.plies[index];
+    if (!ply.from || !ply.to) return session.finalState;
+    try {
+        const state = hydrateSnapshot(before);
+        state.applyMoveCore(
+            ply.from.r, ply.from.c,
+            ply.to.r, ply.to.c,
+            ply.promotionChoice || null,
+            { trackRepetition: false }
+        );
+        return compactSnapshot(state, session.config);
+    } catch (error) {
+        return session.finalState;
+    }
+}
+
+/**
+ * Chronological timeline: the start position, moves interleaved with suit
+ * events, then the final position (§17.12).
+ */
+function buildEntries(session) {
+    if (!session) return [];
+    const entries = [{ type: 'start' }];
+    for (let i = 0; i < session.plies.length; i++) {
+        entries.push({ type: 'move', ply: i });
+        for (const event of session.events) {
+            if (event.afterIndex === i) entries.push({ type: 'event', event });
+        }
+    }
+    // The move entry renders the position *after* the move; the final record
+    // keeps the result reachable even when the last half-move is an event.
+    entries.push({ type: 'final' });
+    return entries;
+}
+
+function escapeHtml(value) {
+    return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+/* ==========================================================================
+   Controller
+   ========================================================================== */
+class ReviewController {
+    constructor(app) {
+        this.app = app;
+        this.session = null;
+        this.entries = [];
+        this.current = 0;
+        this.running = false;
+        this.cancelled = false;
+        this.reopenVictory = false;
+        this.openSource = 'victory';
+        this.closed = false;
+        this.startPly = null;
+        this.recentDurations = [];
+        // Режим, из которого переключились: отмена пересчёта возвращает его
+        // вместе с готовым кэшем (spec §17.10.4).
+        this.modeSwitchFrom = null;
+
+        this.doc = app && app.dom && app.dom.board
+            ? app.dom.board.ownerDocument
+            : (typeof document !== 'undefined' ? document : null);
+        this.refs = this.collectRefs();
+        this.bind();
+    }
+
+    collectRefs() {
+        const get = id => (this.doc ? this.doc.getElementById(id) : null);
+        const arrowSvg = get('reviewArrowSvg');
+        return {
+            progressModal: get('reviewProgressModal'),
+            progressText: get('reviewProgressText'),
+            progressBar: get('reviewProgressBar'),
+            etaText: get('reviewEta'),
+            cancelBtn: get('reviewCancelBtn'),
+            dock: get('reviewDock'),
+            result: get('reviewResult'),
+            timeline: get('reviewTimeline'),
+            counter: get('reviewCounter'),
+            currentCard: get('reviewCurrent'),
+            exitBtn: get('reviewExitBtn'),
+            firstBtn: get('reviewFirstBtn'),
+            prevBtn: get('reviewPrevBtn'),
+            nextBtn: get('reviewNextBtn'),
+            lastBtn: get('reviewLastBtn'),
+            resumeBtn: get('reviewResumeBtn'),
+            retroDock: get('reviewRetroToggle'),
+            arrowSvg,
+            arrowPlayedLine: get('reviewArrowPlayedLine'),
+            arrowBestLine: get('reviewArrowBestLine'),
+            appContainer: this.doc ? this.doc.querySelector('.app-container') : null
+        };
+    }
+
+    bind() {
+        const refs = this.refs;
+        if (refs.cancelBtn) {
+            refs.cancelBtn.addEventListener('click', () => this.cancel());
+        }
+        if (refs.exitBtn) {
+            refs.exitBtn.addEventListener('click', () => this.close());
+        }
+        if (refs.firstBtn) {
+            refs.firstBtn.addEventListener('click', () => this.goToEntry(0));
+        }
+        if (refs.prevBtn) {
+            refs.prevBtn.addEventListener('click', () => this.goToEntry(this.current - 1));
+        }
+        if (refs.nextBtn) {
+            refs.nextBtn.addEventListener('click', () => this.goToEntry(this.current + 1));
+        }
+        if (refs.lastBtn) {
+            refs.lastBtn.addEventListener('click', () => this.goToEntry(this.entries.length - 1));
+        }
+        if (refs.resumeBtn) {
+            refs.resumeBtn.addEventListener('click', () => this.open(this.currentPlyNumber()));
+        }
+        if (refs.retroDock) {
+            refs.retroDock.addEventListener('change', () => this.setRetrospective(refs.retroDock.checked));
+        }
+        if (refs.timeline) {
+            refs.timeline.addEventListener('click', (event) => {
+                const row = event.target && event.target.closest
+                    ? event.target.closest('[data-entry]')
+                    : null;
+                if (!row) return;
+                this.goToEntry(Number(row.dataset.entry));
+            });
+        }
+        if (refs.currentCard) {
+            refs.currentCard.addEventListener('click', (event) => {
+                const action = event.target && event.target.closest
+                    ? event.target.closest('[data-action="retry"]')
+                    : null;
+                if (action) this.retryCurrent();
+            });
+        }
+        if (this.doc) {
+            this.doc.addEventListener('keydown', (event) => this.onKeyDown(event));
+        }
+    }
+
+    onKeyDown(event) {
+        if (!this.app || !this.app.reviewMode) {
+            // The progress modal can be the only visible surface (first pass
+            // after a game). Keep its own focus trap alive even then.
+            this.handleModalKeys(event);
+            return;
+        }
+        // A progress modal can be open on top of the dock during a
+        // recalculation or a retry: do not navigate or trap focus behind it.
+        if (this.refs.progressModal && this.refs.progressModal.classList.contains('open')) {
+            this.handleModalKeys(event, true);
+            return;
+        }
+        const target = event.target;
+        if (target && target.closest && target.closest('input, textarea, select, [contenteditable="true"]')) {
+            return;
+        }
+        switch (event.key) {
+            case 'ArrowLeft':
+                event.preventDefault();
+                this.goToEntry(this.current - 1);
+                break;
+            case 'ArrowRight':
+                event.preventDefault();
+                this.goToEntry(this.current + 1);
+                break;
+            case 'Home':
+                event.preventDefault();
+                this.goToEntry(0);
+                break;
+            case 'End':
+                event.preventDefault();
+                this.goToEntry(this.entries.length - 1);
+                break;
+            case 'Tab':
+                this.trapTab(event);
+                break;
+            case 'Escape':
+                event.preventDefault();
+                this.close();
+                break;
+            default:
+                break;
+        }
+    }
+
+    /** Focus trap and Escape for the progress dialog (spec §4.1, WCAG 2.4.3). */
+    handleModalKeys(event, alsoReview = false) {
+        const modal = this.refs.progressModal;
+        if (!modal || !modal.classList.contains('open')) return;
+        if (event.key === 'Tab') {
+            this.trapFocus(modal, event);
+        } else if (event.key === 'Escape') {
+            event.preventDefault();
+            this.cancel();
+        } else if (alsoReview) {
+            // Swallow review navigation while the dialog is on top.
+            if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+                event.preventDefault();
+            }
+        }
+    }
+
+    /** Keeps keyboard focus inside the review dock (spec §4.5). */
+    trapTab(event) {
+        this.trapFocus(this.refs.dock, event);
+    }
+
+    /** Generic Tab/Shift+Tab trap for a container. */
+    trapFocus(container, event) {
+        if (!container) return;
+        const items = [...container.querySelectorAll(
+            'button, input, [href], [tabindex]:not([tabindex="-1"])'
+        )].filter(el => !el.disabled && el.offsetParent !== null);
+        if (items.length === 0) return;
+        const first = items[0];
+        const last = items[items.length - 1];
+        const active = this.doc ? this.doc.activeElement : null;
+        const inside = active && container.contains(active);
+        if (event.shiftKey) {
+            if (!inside || active === first) {
+                event.preventDefault();
+                last.focus();
+            }
+        } else if (!inside || active === last) {
+            event.preventDefault();
+            first.focus();
+        }
+    }
+
+    /* ---------------------------------------------------------------- mode */
+
+    modeInfo() {
+        const app = this.app;
+        if (app.gameMode === 'custom') {
+            if (app.isCustomAiGame()) {
+                return { mode: 'ai', humanColor: app.customAiSide === 'black' ? 'black' : 'white' };
+            }
+            return { mode: 'hotseat', humanColor: null };
+        }
+        if (app.gameMode === 'ai-white') return { mode: 'ai', humanColor: 'white' };
+        if (app.gameMode === 'ai-black') return { mode: 'ai', humanColor: 'black' };
+        return { mode: 'hotseat', humanColor: null };
+    }
+
+    canOpen() {
+        const app = this.app;
+        return !!app && !!app.engine && app.gameMode !== 'tutorial' && app.engine.isGameOver();
+    }
+
+    hasAnalysablePlies() {
+        const history = (this.app && this.app.engine && this.app.engine.moveHistory) || [];
+        if (history.length === 0) return false;
+        const info = this.modeInfo();
+        if (info.mode === 'hotseat') return true;
+        return history.some(move => move.piece && move.piece.color === info.humanColor);
+    }
+
+    queueIndices() {
+        if (!this.session) return [];
+        const queue = [];
+        for (let i = 0; i < this.session.plies.length; i++) {
+            const ply = this.session.plies[i];
+            if (this.session.mode === 'hotseat' || ply.color === this.session.humanColor) {
+                queue.push(i);
+            }
+        }
+        return queue;
+    }
+
+    countDone(queue) {
+        if (!this.session) return 0;
+        return queue.filter(index => this.session.analysis.has(index)).length;
+    }
+
+    /* -------------------------------------------------------------- public */
+
+    open(startPly = null, source = null) {
+        if (!this.canOpen()) return false;
+        this.startPly = (startPly === null || startPly === undefined)
+            ? null
+            : Number(startPly);
+        if (source === 'history' || source === 'victory' || source === 'dock') {
+            this.openSource = source;
+        } else {
+            this.openSource = this.app.reviewMode ? 'dock' : 'victory';
+        }
+        this.closed = false;
+
+        if (!this.session) {
+            this.session = buildSession(this.app.engine, this.modeInfo());
+            this.switchMode(false);
+            this.recentDurations = [];
+        }
+        this.cancelled = false;
+        this.reopenVictory = false;
+        this.entries = buildEntries(this.session);
+        this.syncRetroToggles();
+
+        const queue = this.queueIndices();
+        const pending = queue.filter(index => !this.session.analysis.has(index));
+        if (pending.length === 0) {
+            // Nothing to run: a pending "switch" can no longer be cancelled.
+            this.modeSwitchFrom = null;
+            this.showReview(this.startPly);
+            this.startPly = null;
+            return true;
+        }
+        this.showProgress(queue);
+        this.analyzeQueue(queue);
+        return true;
+    }
+
+    close() {
+        this.cancelled = this.running;
+        this.closed = true;
+        if (this.app.reviewMode) this.exitMode();
+        this.hideArrows();
+    }
+
+    dispose() {
+        this.cancelled = true;
+        this.reopenVictory = false;
+        this.closed = true;
+        this.session = null;
+        this.entries = [];
+        this.current = 0;
+        this.recentDurations = [];
+        this.modeSwitchFrom = null;
+        this.hideProgress();
+        this.hideArrows();
+        this.syncRetroToggles(false);
+        this.app.reviewMode = false;
+        if (this.refs.appContainer) this.refs.appContainer.classList.remove('review-mode');
+        if (this.refs.dock) this.refs.dock.hidden = true;
+    }
+
+    goTo(plyNumber) {
+        if (!this.session) return;
+        this.entries = buildEntries(this.session);
+        const index = this.entryIndexForPly(plyNumber);
+        if (index >= 0) this.goToEntry(index);
+    }
+
+    /** Index of the record for a half-move number; `0` is the start record. */
+    entryIndexForPly(plyNumber) {
+        const value = Number(plyNumber);
+        if (value === 0) {
+            return this.entries.findIndex(entry => entry.type === 'start');
+        }
+        return this.entries.findIndex(entry =>
+            entry.type === 'move' &&
+            this.session.plies[entry.ply].index === value);
+    }
+
+    goToEntry(index) {
+        if (!this.entries.length) return;
+        const next = Math.max(0, Math.min(this.entries.length - 1, index));
+        this.current = next;
+        this.renderCurrent();
+    }
+
+    getCurrent() {
+        if (!this.session || !this.entries.length) {
+            return { state: null, before: null, move: null, analysis: null, event: null };
+        }
+        const entry = this.entries[this.current];
+        if (!entry) return { state: null, before: null, move: null, analysis: null, event: null };
+        if (entry.type === 'start') {
+            return {
+                state: this.session.states[0] || this.session.finalState,
+                before: null,
+                move: null,
+                analysis: null,
+                event: null,
+                start: true
+            };
+        }
+        if (entry.type === 'final') {
+            return {
+                state: this.session.finalState,
+                before: null,
+                move: null,
+                analysis: null,
+                event: null,
+                final: true
+            };
+        }
+        if (entry.type === 'event') {
+            const state = stateAfterPly(this.session, entry.event.afterIndex) ||
+                this.session.finalState;
+            return { state, before: null, move: null, analysis: null, event: entry.event };
+        }
+        const move = this.session.plies[entry.ply];
+        return {
+            state: stateAfterPly(this.session, entry.ply),
+            before: this.session.states[entry.ply] || null,
+            move,
+            analysis: this.session.analysis.get(entry.ply) || null,
+            event: null
+        };
+    }
+
+    setRetrospective(flag) {
+        const value = !!flag;
+        // Checking this before touching the checkbox: during a running pass
+        // the mode must not change, so the checkbox has to be reset to the
+        // actual state instead of showing the rejected choice.
+        if (!this.session || this.running) {
+            this.syncRetroToggles();
+            return;
+        }
+        if (!!this.session.retrospective === value) {
+            this.syncRetroToggles(value);
+            return;
+        }
+        this.modeSwitchFrom = !!this.session.retrospective;
+        this.switchMode(value);
+        this.recentDurations = [];
+        const ply = this.currentPlyNumber();
+        if (this.app.reviewMode) {
+            this.open(ply);
+        } else if (this.refs.dock) {
+            this.refs.dock.hidden = true;
+        }
+    }
+
+    /**
+     * Switches the active analysis cache. Both directions are kept, so
+     * returning to a mode that was already computed is instant and cancel
+     * never destroys finished results (spec §17.10.4).
+     */
+    switchMode(retro) {
+        if (!this.session || !this.session.analysisModes) return;
+        const value = !!retro;
+        this.session.retrospective = value;
+        this.session.analysis = value
+            ? this.session.analysisModes.retro
+            : this.session.analysisModes.honest;
+    }
+
+    /**
+     * Cancel tail for a mode switch: restores the previous mode and its
+     * cache, then syncs the checkbox. Returns true when a switch happened.
+     */
+    revertModeSwitch() {
+        if (this.modeSwitchFrom === null) return false;
+        const previous = this.modeSwitchFrom;
+        this.modeSwitchFrom = null;
+        this.switchMode(previous);
+        this.syncRetroToggles();
+        return true;
+    }
+
+    cancel() {
+        this.cancelled = true;
+        // Cancelling the very first pass returns to the victory screen, where
+        // the review button continues from the session cache. Entering from
+        // the history table or recalculating from the dock stays in review
+        // mode (partial badges + «Продолжить анализ»).
+        this.reopenVictory = !this.app.reviewMode && this.openSource !== 'history';
+        this.startPly = null;
+        if (!this.running) {
+            this.hideProgress();
+            if (this.reopenVictory) this.returnToVictory();
+            else this.showPartialReview();
+        }
+    }
+
+    returnToVictory() {
+        this.reopenVictory = false;
+        const modal = this.app && this.app.dom ? this.app.dom.victoryModal : null;
+        if (modal) modal.classList.add('open');
+    }
+
+    /**
+     * Shows the review with whatever analysis is ready. Used when a
+     * recalculation (or a first pass entered from the history table) is
+     * cancelled: the player stays in review and can resume.
+     */
+    showPartialReview() {
+        if (!this.session) return;
+        this.entries = buildEntries(this.session);
+        if (!this.entries.length) return;
+        this.enterMode();
+        this.renderTimeline();
+        this.current = Math.max(0, Math.min(this.entries.length - 1, this.current));
+        this.renderCurrent();
+        const row = this.refs.timeline
+            ? this.refs.timeline.querySelector('.review-row.current')
+            : null;
+        if (row && typeof row.focus === 'function') row.focus({ preventScroll: true });
+    }
+
+    /* ------------------------------------------------------------ analysis */
+
+    async analyzeQueue(queue) {
+        if (this.running || !this.session) return;
+        this.running = true;
+        const total = queue.length;
+        let durations = this.recentDurations.slice();
+        this.updateProgress(this.countDone(queue), total, estimateEta(durations, this.countDone(queue), total));
+
+        for (const index of queue) {
+            if (this.cancelled || !this.session) break;
+            if (this.session.analysis.has(index)) continue;
+            const started = Date.now();
+            let record = null;
+            try {
+                record = await this.analyzePly(index);
+            } catch (error) {
+                record = { error: true, message: String((error && error.message) || error) };
+            }
+            if (this.cancelled || !this.session) break;
+            if (record) this.session.analysis.set(index, record);
+            durations.push(Math.max(1, Date.now() - started));
+            this.recentDurations = durations.slice(-5);
+            const done = this.countDone(queue);
+            this.updateProgress(done, total, estimateEta(durations, done, total));
+            if (this.app.reviewMode) this.renderTimeline();
+            await new Promise(resolve => setTimeout(resolve, 0));
+        }
+
+        this.running = false;
+        this.hideProgress();
+        if (!this.session) {
+            this.modeSwitchFrom = null;
+            return;
+        }
+        if (this.cancelled) {
+            this.cancelled = false;
+            this.startPly = null;
+            // A cancelled mode switch returns to the previous mode *with*
+            // its finished cache, so the dock shows the complete earlier
+            // analysis instead of partial results of the new mode.
+            this.revertModeSwitch();
+            if (this.reopenVictory) {
+                this.returnToVictory();
+            } else if (!this.closed && (this.app.reviewMode || this.openSource === 'history')) {
+                // Cancelled recalculation or history entry: show the partial
+                // state and offer «Продолжить анализ» instead of stale badges.
+                this.showPartialReview();
+            }
+            return;
+        }
+        this.modeSwitchFrom = null;
+        const ply = this.startPly;
+        this.startPly = null;
+        this.showReview(ply);
+    }
+
+    async analyzePly(index) {
+        const session = this.session;
+        if (!session) return null;
+        const ply = session.plies[index];
+        const snapshot = session.states[index];
+        if (!ply || !snapshot) {
+            return { error: true, message: 'Нет снимка позиции' };
+        }
+
+        const state = hydrateSnapshot(snapshot);
+        const ai = new ChessDurakAI(state);
+        const result = await ai.findBestMove(ply.color, 'hard', {
+            state,
+            maxDepth: REVIEW_PROFILE.maxDepth,
+            softMs: REVIEW_PROFILE.softMs,
+            hardMs: REVIEW_PROFILE.hardMs,
+            fairBank: !session.retrospective,
+            seed: REVIEW_PROFILE.seed,
+            collectScores: true,
+            shouldStop: () => this.cancelled
+        });
+
+        if (this.cancelled) return null;
+        if (!result || !Array.isArray(result.scores) || result.scores.length === 0) {
+            return { error: true, message: 'Поиск не завершил ни одной итерации' };
+        }
+
+        const promotion = ply.promotionChoice && ply.promotionChoice.type
+            ? ply.promotionChoice.type
+            : null;
+        // The search always promotes to a queen (getPromotionChoice), so any
+        // other promotion is scored by the fallback below.
+        const playedEntry = result.scores.find(entry =>
+            sameSquare(entry.move, ply) && (!promotion || promotion === 'Q'));
+
+        let playedScore;
+        let rank = null;
+        let fallback = false;
+        if (playedEntry) {
+            playedScore = playedEntry.score;
+            rank = result.scores.indexOf(playedEntry) + 1;
+        } else {
+            fallback = true;
+            playedScore = await this.scoreFallback(state, ply);
+            if (this.cancelled) return null;
+        }
+
+        const bestEntry = result.scores[0];
+        const bestScore = bestEntry.score;
+        const loss = Math.max(0, bestScore - playedScore);
+        const badge = classifyReview(loss, bestScore, playedScore);
+        const outcome = describeMoveOutcome(state, ply);
+        // The card prints the best move with the same check/mate suffix the
+        // engine writes into played notation (§17.12), so the alternative is
+        // applied once here instead of on every render.
+        const bestOutcome = describeMoveOutcome(state, {
+            ...bestEntry.move,
+            promotionChoice: promotionForMove(state, bestEntry.move, ply.color)
+        });
+
+        return {
+            best: bestEntry.move,
+            scores: result.scores,
+            bestScore,
+            playedScore,
+            loss,
+            rank,
+            badge: badge.key,
+            badgeLabel: badgeLabelFor(badge, bestScore, playedScore),
+            inCheckBefore: outcome.inCheckBefore,
+            givesCheck: outcome.givesCheck,
+            givesMate: outcome.givesMate,
+            bestGivesCheck: bestOutcome.givesCheck,
+            bestGivesMate: bestOutcome.givesMate,
+            depth: result.depthCompleted,
+            fallback
+        };
+    }
+
+    /**
+     * Exact score of a move that the root search did not evaluate as played
+     * (a promotion to anything but a queen). The move is applied to a clone and
+     * a short search is run for the opponent; the sign is inverted.
+     */
+    async scoreFallback(state, ply) {
+        const after = state.cloneState();
+        try {
+            after.applyMoveCore(
+                ply.from.r, ply.from.c,
+                ply.to.r, ply.to.c,
+                ply.promotionChoice || null,
+                { trackRepetition: true }
+            );
+        } catch (error) {
+            return 0;
+        }
+        if (after.status === 'checkmate') {
+            return after.winner === ply.color ? MATE : -MATE;
+        }
+        if (after.status === 'stalemate' || after.status === 'repetition') return 0;
+        const opponentAi = new ChessDurakAI(after);
+        const reply = await opponentAi.findBestMove(after.turn, 'hard', {
+            state: after,
+            maxDepth: 3,
+            softMs: 500,
+            hardMs: 900,
+            fairBank: !this.session.retrospective,
+            seed: REVIEW_PROFILE.seed,
+            withStats: true,
+            shouldStop: () => this.cancelled
+        });
+        if (!reply || !Number.isFinite(reply.score)) return 0;
+        return -reply.score;
+    }
+
+    async retryCurrent() {
+        if (this.running || !this.session || !this.entries.length) return;
+        const entry = this.entries[this.current];
+        if (!entry || entry.type !== 'move') return;
+        const index = entry.ply;
+        this.running = true;
+        this.cancelled = false;
+        this.showProgress([index]);
+        this.updateProgress(0, 1, REVIEW_PROFILE.softMs);
+        let record = null;
+        try {
+            record = await this.analyzePly(index);
+        } catch (error) {
+            record = { error: true, message: String((error && error.message) || error) };
+        }
+        if (this.session && record && !this.cancelled) {
+            this.session.analysis.set(index, record);
+            this.renderTimeline();
+            this.renderCurrent();
+        }
+        this.running = false;
+        this.hideProgress();
+    }
+
+    /* ------------------------------------------------------------- progress */
+
+    showProgress(queue) {
+        if (!this.refs.progressModal) return;
+        this.refs.progressModal.removeAttribute('inert');
+        this.refs.progressModal.setAttribute('aria-hidden', 'false');
+        this.refs.progressModal.classList.add('open');
+        this.updateProgress(this.countDone(queue), queue.length,
+            estimateEta(this.recentDurations, this.countDone(queue), queue.length));
+        // A dialog must receive focus; «Отмена» is its only action.
+        if (this.refs.cancelBtn) this.refs.cancelBtn.focus({ preventScroll: true });
+    }
+
+    hideProgress() {
+        if (this.refs.progressModal) {
+            this.refs.progressModal.classList.remove('open');
+            this.refs.progressModal.setAttribute('aria-hidden', 'true');
+            this.refs.progressModal.setAttribute('inert', '');
+        }
+        // Return focus out of the now-hidden dialog.
+        const row = this.app && this.app.reviewMode && this.refs.timeline
+            ? this.refs.timeline.querySelector('.review-row.current')
+            : null;
+        const fallback = this.app && this.app.dom ? this.app.dom.viewBoardBtn : null;
+        const target = row || (fallback && !fallback.hidden ? fallback : null);
+        if (target && typeof target.focus === 'function') {
+            target.focus({ preventScroll: true });
+        }
+    }
+
+    updateProgress(done, total, eta) {
+        const refs = this.refs;
+        const percent = total > 0 ? Math.round((done / total) * 100) : 0;
+        if (refs.progressText) {
+            const label = this.session && this.session.mode === 'hotseat' ? 'Ходы' : 'Ходы игрока';
+            refs.progressText.textContent = `${label}: ${done} / ${total} · ${percent}%`;
+        }
+        if (refs.progressBar) {
+            refs.progressBar.style.width = `${percent}%`;
+            refs.progressBar.setAttribute('aria-valuenow', String(percent));
+        }
+        if (refs.etaText) {
+            refs.etaText.textContent = done >= total ? 'Готово' : formatEta(eta);
+        }
+    }
+
+    syncRetroToggles(flag) {
+        const value = flag === undefined
+            ? !!(this.session && this.session.retrospective)
+            : !!flag;
+        if (this.refs.retroDock) this.refs.retroDock.checked = value;
+    }
+
+    /* ----------------------------------------------------------- rendering */
+
+    showReview(startPly) {
+        if (!this.session) return;
+        this.entries = buildEntries(this.session);
+        if (!this.entries.length) return;
+        this.enterMode();
+        this.renderTimeline();
+
+        let target = this.entries.length - 1;
+        if (startPly !== null && startPly !== undefined) {
+            const found = this.entryIndexForPly(startPly);
+            if (found >= 0) target = found;
+        }
+        this.current = Math.max(0, Math.min(this.entries.length - 1, target));
+        this.renderCurrent();
+
+        // Move keyboard focus into the dock without scrolling the page: on
+        // stacked layouts the dock is below the board and focusing normally
+        // would push the board out of the viewport.
+        const currentRow = this.refs.timeline
+            ? this.refs.timeline.querySelector('.review-row.current')
+            : null;
+        if (currentRow && typeof currentRow.focus === 'function') {
+            currentRow.focus({ preventScroll: true });
+        }
+    }
+
+    enterMode() {
+        this.app.reviewMode = true;
+        if (this.refs.appContainer) this.refs.appContainer.classList.add('review-mode');
+        if (this.refs.dock) this.refs.dock.hidden = false;
+        this.syncRetroToggles();
+    }
+
+    exitMode() {
+        this.app.reviewMode = false;
+        if (this.refs.appContainer) this.refs.appContainer.classList.remove('review-mode');
+        if (this.refs.dock) this.refs.dock.hidden = true;
+        this.hideArrows();
+        this.app.renderAll();
+    }
+
+    /**
+     * The board speaks in `reviewMarks` now: the played move is always marked
+     * on the after-move board, the best move additionally when it differs and
+     * its analysis is ready (§17.12). The old yellow `lastMove` highlight is
+     * not reused, so both arrows keep their own colours.
+     */
+    viewOf(current) {
+        if (!current || !current.state) return null;
+        const view = Object.assign({}, current.state);
+        view.lastMove = null;
+        view.spawnEvents = [];
+        view.reviewMarks = null;
+        if (!current.move) return view;
+        const played = {
+            from: { ...current.move.from },
+            to: { ...current.move.to }
+        };
+        const analysis = current.analysis;
+        const best = analysis && !analysis.error && analysis.best &&
+            analysis.best.from && analysis.best.to &&
+            !sameSquare(analysis.best, current.move)
+            ? { from: { ...analysis.best.from }, to: { ...analysis.best.to } }
+            : null;
+        view.reviewMarks = { played, best };
+        return view;
+    }
+
+    renderCurrent() {
+        const current = this.getCurrent();
+        if (!this.session || !current.state) return;
+        const view = this.viewOf(current);
+        this.app.renderBoard(view);
+        this.app.renderPlayerPanels(view);
+        this.app.renderDeck(view);
+        this.updateTimelineHighlight();
+        this.updateCounter();
+        this.updateCard(current);
+        this.updateArrows(current);
+    }
+
+    badgeFor(index) {
+        const record = this.session ? this.session.analysis.get(index) : null;
+        if (record) {
+            return record.error
+                ? REVIEW_BADGES.error
+                : (REVIEW_BADGES[record.badge] || REVIEW_BADGES.pending);
+        }
+        const queue = this.queueIndices();
+        return queue.includes(index) ? REVIEW_BADGES.pending : null;
+    }
+
+    /** Dynamic badge text of a ply («Мат в 3», «Мат соперника»…) (§17.11). */
+    badgeLabelFor(index) {
+        const record = this.session ? this.session.analysis.get(index) : null;
+        if (!record) {
+            const badge = this.badgeFor(index);
+            return badge ? badge.label : '';
+        }
+        if (record.error) return REVIEW_BADGES.error.label;
+        if (record.badgeLabel) return record.badgeLabel;
+        const badge = REVIEW_BADGES[record.badge] || REVIEW_BADGES.pending;
+        return badge.label;
+    }
+
+    /** Compact side marker and wording for a ply colour (§17.15). */
+    sideInfo(color) {
+        const white = color !== 'black';
+        return {
+            key: white ? 'white' : 'black',
+            marker: white ? 'Б' : 'Ч',
+            word: white ? 'белые' : 'чёрные',
+            genitive: white ? 'белых' : 'чёрных'
+        };
+    }
+
+    /**
+     * Side to move in the first recorded position. A truncated session starts
+     * with any colour, so `plies[0].color` wins over the turn parity; an empty
+     * history falls back to `states[0].turn` or white.
+     */
+    startColor() {
+        const session = this.session;
+        if (!session) return 'white';
+        if (session.plies && session.plies.length && session.plies[0].color) {
+            return session.plies[0].color;
+        }
+        if (session.states && session.states[0] && session.states[0].turn) {
+            return session.states[0].turn;
+        }
+        return 'white';
+    }
+
+    renderTimeline() {
+        const refs = this.refs;
+        if (!refs.timeline || !this.session) return;
+
+        if (refs.result) {
+            const parts = [describeResult(this.session)];
+            parts.push(pliesLabel(this.session.plies.length));
+            if (this.session.truncated > 0) {
+                parts.push(`первые ${this.session.truncated} не показаны`);
+            }
+            refs.result.textContent = parts.join(' · ');
+        }
+
+        const rows = [];
+        const startSide = this.sideInfo(this.startColor());
+        this.entries.forEach((entry, entryIndex) => {
+            if (entry.type === 'start') {
+                rows.push(
+                    `<button type="button" class="review-row review-row-start" data-entry="${entryIndex}" aria-label="Начальная позиция, ход ${startSide.genitive}">` +
+                    `<span class="review-row-num">⚑</span>` +
+                    `<span class="review-row-move">Начальная позиция · ход ${startSide.genitive}</span>` +
+                    `<span class="review-badge badge-none" aria-hidden="true"></span>` +
+                    `</button>`
+                );
+                return;
+            }
+            if (entry.type === 'final') {
+                const label = describeResult(this.session);
+                rows.push(
+                    `<button type="button" class="review-row review-row-final" data-entry="${entryIndex}" aria-label="Конечная позиция: ${escapeHtml(label)}">` +
+                    `<span class="review-row-num">🏁</span>` +
+                    `<span class="review-row-move">Конечная позиция</span>` +
+                    `<span class="review-badge badge-none" aria-hidden="true"></span>` +
+                    `</button>`
+                );
+                return;
+            }
+            if (entry.type === 'event') {
+                rows.push(
+                    `<button type="button" class="review-row review-row-event" data-entry="${entryIndex}">` +
+                    `<span class="review-row-num">•</span>` +
+                    `<span class="review-row-move">${escapeHtml(entry.event.text)}</span>` +
+                    `</button>`
+                );
+                return;
+            }
+            const ply = this.session.plies[entry.ply];
+            const side = this.sideInfo(ply.color);
+            const badge = this.badgeFor(entry.ply);
+            const label = this.badgeLabelFor(entry.ply);
+            const badgeHtml = badge
+                ? `<span class="review-badge badge-${badge.key}" title="${escapeHtml(label || badge.label)}">${badge.icon}</span>`
+                : '<span class="review-badge badge-none" aria-hidden="true"></span>';
+            const aria = `Ход ${ply.index} (${side.word}): ${notationForAria(ply.notation)}` +
+                (label ? `, ${label}` : '');
+            rows.push(
+                `<button type="button" class="review-row" data-entry="${entryIndex}" aria-label="${escapeHtml(aria)}">` +
+                `<span class="review-row-num">${ply.index}.</span>` +
+                `<span class="review-side review-side-${side.key}" aria-hidden="true">${side.marker}</span>` +
+                `<span class="review-row-move">${escapeHtml(ply.notation)}</span>` +
+                badgeHtml +
+                `</button>`
+            );
+        });
+        // Rebuilding the list must not drop focus: the row that had it is
+        // re-focused after the render (arrow-key navigation keeps working).
+        const active = this.doc ? this.doc.activeElement : null;
+        const focusedEntry = active && refs.timeline.contains(active) &&
+            active.dataset && active.dataset.entry !== undefined
+            ? String(active.dataset.entry)
+            : null;
+        refs.timeline.innerHTML = rows.join('');
+        if (focusedEntry !== null) {
+            const focusedRow = refs.timeline.querySelector(`[data-entry="${focusedEntry}"]`);
+            if (focusedRow && typeof focusedRow.focus === 'function') {
+                focusedRow.focus({ preventScroll: true });
+            }
+        }
+
+        const pending = this.queueIndices().some(index => !this.session.analysis.has(index));
+        if (refs.resumeBtn) refs.resumeBtn.hidden = !pending || this.running;
+        this.updateCounter();
+        this.updateTimelineHighlight();
+    }
+
+    updateTimelineHighlight() {
+        const refs = this.refs;
+        if (!refs.timeline) return;
+        const rows = refs.timeline.querySelectorAll('[data-entry]');
+        let currentRow = null;
+        rows.forEach(row => {
+            const isCurrent = Number(row.dataset.entry) === this.current;
+            row.classList.toggle('current', isCurrent);
+            if (isCurrent) currentRow = row;
+        });
+        // Scroll only the timeline itself. `scrollIntoView` would also scroll
+        // the page and push the board out of the viewport on stacked layouts.
+        // Both axes are handled so the same code serves the vertical and the
+        // horizontal mobile timeline (§17.16.3); one axis is always a no-op.
+        if (currentRow) {
+            const listRect = refs.timeline.getBoundingClientRect();
+            const rowRect = currentRow.getBoundingClientRect();
+            if (rowRect.top < listRect.top) {
+                refs.timeline.scrollTop -= listRect.top - rowRect.top;
+            } else if (rowRect.bottom > listRect.bottom) {
+                refs.timeline.scrollTop += rowRect.bottom - listRect.bottom;
+            }
+            if (rowRect.left < listRect.left) {
+                refs.timeline.scrollLeft -= listRect.left - rowRect.left;
+            } else if (rowRect.right > listRect.right) {
+                refs.timeline.scrollLeft += rowRect.right - listRect.right;
+            }
+        }
+    }
+
+    updateCounter() {
+        if (!this.refs.counter || !this.session) return;
+        const entry = this.entries[this.current];
+        let plyNumber = 0;
+        if (entry) {
+            if (entry.type === 'start') {
+                plyNumber = 0;
+            } else if (entry.type === 'move') {
+                plyNumber = this.session.plies[entry.ply].index;
+            } else if (entry.type === 'final') {
+                plyNumber = this.session.plies.length;
+            } else {
+                plyNumber = (this.session.plies[entry.event.afterIndex] || { index: 1 }).index;
+            }
+        }
+        this.refs.counter.textContent = `${plyNumber} / ${this.session.plies.length}`;
+    }
+
+    updateCard(current) {
+        const refs = this.refs;
+        if (!refs.currentCard) return;
+        const retry = '<button type="button" class="btn-text-action review-retry" data-action="retry">Повторить</button>';
+
+        if (current.start) {
+            const startSide = this.sideInfo(this.startColor());
+            refs.currentCard.innerHTML =
+                `<p class="review-current-title">Начальная позиция</p>` +
+                `<p class="review-current-text">Позиция до первого полухода. Ход ${startSide.genitive}.</p>` +
+                `<p class="review-current-note">Стрелки и оценка хода не показываются.</p>`;
+            return;
+        }
+        if (current.final) {
+            refs.currentCard.innerHTML =
+                `<p class="review-current-title">Конечная позиция</p>` +
+                `<p class="review-current-text">${escapeHtml(describeResult(this.session))}</p>` +
+                `<p class="review-current-note">Итоговая доска; оценка хода не показывается.</p>`;
+            return;
+        }
+        if (current.event) {
+            refs.currentCard.innerHTML =
+                `<p class="review-current-title">Событие</p>` +
+                `<p class="review-current-text">${escapeHtml(current.event.text)}</p>`;
+            return;
+        }
+        if (!current.move) {
+            refs.currentCard.textContent = '';
+            return;
+        }
+
+        const analysis = current.analysis;
+        const played = escapeHtml(current.move.notation);
+        const side = this.sideInfo(current.move.color);
+        if (!analysis) {
+            refs.currentCard.innerHTML =
+                `<p class="review-current-title">Ход ${current.move.index} — ${side.word}</p>` +
+                `<p class="review-current-text">${played}</p>` +
+                `<p class="review-current-note">Анализ хода ещё не готов.</p>`;
+            return;
+        }
+        if (analysis.error) {
+            refs.currentCard.innerHTML =
+                `<p class="review-current-title">Ход ${current.move.index} — ${side.word}</p>` +
+                `<p class="review-current-text">${played}</p>` +
+                `<p class="review-current-note">Не удалось посчитать этот ход. ${retry}</p>`;
+            return;
+        }
+
+        const badge = REVIEW_BADGES[analysis.badge] || REVIEW_BADGES.pending;
+        const label = analysis.badgeLabel || badge.label;
+        // The best move is an alternative from the *before* position: on the
+        // after-move board its source square may already be empty (§17.12).
+        const sourceBoard = (current.before && current.before.board) || current.state.board;
+        const bestPromotion = promotionForMove(sourceBoard, analysis.best, current.move.color);
+        const bestLabel = moveLabel(sourceBoard, analysis.best, bestPromotion);
+        const bestSuffix = analysis.bestGivesMate ? '#' : (analysis.bestGivesCheck ? '+' : '');
+
+        const legend =
+            `<p class="review-current-note review-legend">` +
+            `<span class="review-legend-played review-arrow-key">— Сыграно</span> · ` +
+            `<span class="review-legend-best review-arrow-key">⇢ Лучший ход</span></p>`;
+
+        refs.currentCard.innerHTML =
+            `<p class="review-current-title">Ход ${current.move.index} — ${side.word} <span class="review-badge badge-${badge.key}">${badge.icon}</span> ${escapeHtml(label)}</p>` +
+            `<p class="review-current-line">Лучший ход: <strong>${escapeHtml(bestLabel + bestSuffix)}</strong></p>` +
+            `<p class="review-current-line">Сыграно: <strong>${played}</strong></p>` +
+            legend;
+    }
+
+    /* --------------------------------------------------------------- arrow */
+
+    /**
+     * Two independent arrows on the after-move board (§17.12): the played move
+     * (green, solid) is always drawn, the best move (amber, dashed) only when
+     * its analysis is ready and it differs from the played move.
+     */
+    updateArrows(current) {
+        const move = current.move;
+        if (!move || !move.from || !move.to) {
+            this.hideArrows();
+            return;
+        }
+        this.showPlayedArrow(move);
+        const analysis = current.analysis;
+        const best = analysis && !analysis.error ? analysis.best : null;
+        if (best && best.from && best.to && !sameSquare(best, move)) {
+            this.showBestArrow(best);
+        } else {
+            this.hideBestArrow();
+        }
+    }
+
+    setArrowLine(line, move) {
+        if (!line) return;
+        const flip = !!this.app.isFlipped;
+        const x1 = (flip ? 7 - move.from.c : move.from.c) + 0.5;
+        const y1 = (flip ? 7 - move.from.r : move.from.r) + 0.5;
+        const x2 = (flip ? 7 - move.to.c : move.to.c) + 0.5;
+        const y2 = (flip ? 7 - move.to.r : move.to.r) + 0.5;
+        line.setAttribute('x1', String(x1));
+        line.setAttribute('y1', String(y1));
+        line.setAttribute('x2', String(x2));
+        line.setAttribute('y2', String(y2));
+    }
+
+    showPlayedArrow(move) {
+        const refs = this.refs;
+        if (!refs.arrowSvg || !refs.arrowPlayedLine || !move || !move.from || !move.to) return;
+        this.setArrowLine(refs.arrowPlayedLine, move);
+        refs.arrowPlayedLine.removeAttribute('hidden');
+        this.syncArrowSvg();
+    }
+
+    showBestArrow(move) {
+        const refs = this.refs;
+        if (!refs.arrowSvg || !refs.arrowBestLine || !move || !move.from || !move.to) return;
+        this.setArrowLine(refs.arrowBestLine, move);
+        refs.arrowBestLine.removeAttribute('hidden');
+        this.syncArrowSvg();
+    }
+
+    hideBestArrow() {
+        if (this.refs.arrowBestLine) this.refs.arrowBestLine.setAttribute('hidden', '');
+        this.syncArrowSvg();
+    }
+
+    /** The SVG is visible while at least one of its two lines is visible. */
+    syncArrowSvg() {
+        const refs = this.refs;
+        if (!refs.arrowSvg) return;
+        const played = !!refs.arrowPlayedLine && !refs.arrowPlayedLine.hasAttribute('hidden');
+        const best = !!refs.arrowBestLine && !refs.arrowBestLine.hasAttribute('hidden');
+        if (played || best) {
+            refs.arrowSvg.removeAttribute('hidden');
+            refs.arrowSvg.setAttribute('aria-hidden', 'false');
+        } else {
+            refs.arrowSvg.setAttribute('hidden', '');
+            refs.arrowSvg.setAttribute('aria-hidden', 'true');
+        }
+    }
+
+    hideArrows() {
+        const refs = this.refs;
+        if (refs.arrowPlayedLine) refs.arrowPlayedLine.setAttribute('hidden', '');
+        if (refs.arrowBestLine) refs.arrowBestLine.setAttribute('hidden', '');
+        this.syncArrowSvg();
+    }
+
+    /* ------------------------------------------------------------ navigation */
+
+    currentPlyNumber() {
+        if (!this.session || !this.entries.length) return null;
+        const entry = this.entries[this.current];
+        if (!entry) return null;
+        if (entry.type === 'start') return 0;
+        if (entry.type === 'final') return null;
+        if (entry.type === 'move') return this.session.plies[entry.ply].index;
+        const ply = this.session.plies[entry.event.afterIndex];
+        return ply ? ply.index : null;
+    }
+}
+
+/**
  * Chess Durak - Main Application Controller
  */
 class ChessDurakApp {
@@ -3410,9 +5154,12 @@ class ChessDurakApp {
         this.gameToken = 0;            // Game session token to prevent race conditions
         this.drawOfferDeclined = false; // The player refused the threefold draw offer in this game
         this.toastTimer = null;         // Timeout id for the transient in-board notification
+        this.reviewMode = false;        // Post-game review: board is read-only
+        this.review = null;             // ReviewController instance
 
         this.initDOMElements();
         this.bindEvents();
+        this.review = new ReviewController(this);
         this.startNewGame();
     }
 
@@ -3613,7 +5360,22 @@ class ChessDurakApp {
             this.dom.closeVictoryBtn.addEventListener('click', () => this.dom.victoryModal.classList.remove('open'));
         }
         if (this.dom.viewBoardBtn) {
-            this.dom.viewBoardBtn.addEventListener('click', () => this.dom.victoryModal.classList.remove('open'));
+            this.dom.viewBoardBtn.addEventListener('click', () => {
+                this.dom.victoryModal.classList.remove('open');
+                if (this.review) this.review.open();
+            });
+        }
+        // After the game the history table becomes a review entry point: a
+        // click on a move cell opens the review at that half-move.
+        if (this.dom.historyTableBody) {
+            this.dom.historyTableBody.addEventListener('click', (e) => {
+                if (!this.review || !this.engine.isGameOver()) return;
+                const cell = e.target && e.target.closest
+                    ? e.target.closest('[data-ply]')
+                    : null;
+                if (!cell) return;
+                this.review.open(Number(cell.dataset.ply), 'history');
+            });
         }
         this.dom.victoryModal.addEventListener('click', (e) => {
             if (e.target === this.dom.victoryModal) {
@@ -4255,6 +6017,8 @@ class ChessDurakApp {
 
     undoMove() {
         if (this.isAiThinking) return;
+        // A review session is tied to the finished game; undo invalidates it.
+        if (this.review) this.review.dispose();
         this.hintSquares = null;
 
         // Undo always dismisses an open empty-bank offer; the restored snapshot
@@ -4319,17 +6083,22 @@ class ChessDurakApp {
 
             if (isWhite) {
                 const tr = document.createElement('tr');
+                // Real buttons: the cells are a review entry point, so they
+                // must be reachable with Tab and activated by Enter/Space.
                 tr.innerHTML = `
-                    <td>${moveNum}.</td>
-                    <td><strong>${move.notation}</strong></td>
-                    <td id="move-${moveNum}-black">-</td>
+                    <td><button type="button" class="history-ply" data-ply="${i + 1}" aria-label="Разобрать позицию после хода ${i + 1}">${moveNum}.</button></td>
+                    <td><button type="button" class="history-ply" data-ply="${i + 1}" aria-label="Разобрать: ${move.notation}"><strong>${move.notation}</strong></button></td>
+                    <td><button type="button" class="history-ply" data-ply="${i + 2}" id="move-${moveNum}-black" aria-label="Ход чёрных ещё не сделан">-</button></td>
                 `;
                 // Rebuild in reverse chronological order as well.
                 this.dom.historyTableBody.prepend(tr);
             } else {
-                const blackTd = document.getElementById(`move-${moveNum}-black`);
-                if (blackTd) {
-                    blackTd.innerHTML = `<strong>${move.notation}</strong>`;
+                const blackBtn = document.getElementById(`move-${moveNum}-black`);
+                if (blackBtn) {
+                    blackBtn.innerHTML = `<strong>${move.notation}</strong>`;
+                    if (typeof blackBtn.setAttribute === 'function') {
+                        blackBtn.setAttribute('aria-label', `Разобрать: ${move.notation}`);
+                    }
                 }
             }
         }
@@ -4349,6 +6118,7 @@ class ChessDurakApp {
      * used, except that an active custom game reuses its saved settings.
      */
     startNewGame(config = undefined, customOptions = null) {
+        if (this.review) this.review.dispose();
         const explicitCustom = config !== undefined && config !== null;
         const effectiveConfig = explicitCustom
             ? config
@@ -4440,31 +6210,41 @@ class ChessDurakApp {
 
     toggleFlipBoard() {
         this.isFlipped = !this.isFlipped;
-        this.renderAll();
+        // In review mode render the selected snapshot, not the live engine.
+        if (this.reviewMode && this.review) {
+            this.review.renderCurrent();
+        } else {
+            this.renderAll();
+        }
     }
 
     /**
-     * Re-renders the entire UI state
+     * Re-renders the entire UI state.
+     *
+     * `state` defaults to the live engine; the review screen passes a compact
+     * snapshot instead, so one board renderer serves both modes.
      */
-    renderAll() {
-        this.renderBoard();
-        this.renderPlayerPanels();
-        this.renderDeck();
+    renderAll(state = null) {
+        const view = state || this.engine;
+        this.renderBoard(view);
+        this.renderPlayerPanels(view);
+        this.renderDeck(view);
     }
 
-    renderBoard() {
+    renderBoard(state = this.engine) {
+        const engine = state;
         this.dom.board.innerHTML = '';
         this.renderCoordinates();
 
         const rows = this.isFlipped ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
         const cols = this.isFlipped ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
 
-        const kingInCheck = !this.engine.drawReason &&
-            (this.engine.status === 'check' || this.engine.status === 'checkmate');
+        const kingInCheck = !engine.drawReason &&
+            (engine.status === 'check' || engine.status === 'checkmate');
         // NOTE: 'repetition', 'stalemate' and agreed draws are game-over conditions, never a check,
         // so the king is not highlighted for them.
 
-        const inCheckKingPos = kingInCheck ? this.engine.board.findKing(this.engine.turn) : null;
+        const inCheckKingPos = kingInCheck ? engine.board.findKing(engine.turn) : null;
 
         for (const r of rows) {
             for (const c of cols) {
@@ -4479,17 +6259,35 @@ class ChessDurakApp {
                     square.classList.add('selected');
                 }
 
-                if (this.engine.lastMove) {
-                    if (this.engine.lastMove.from.r === r && this.engine.lastMove.from.c === c) {
+                if (engine.lastMove) {
+                    if (engine.lastMove.from.r === r && engine.lastMove.from.c === c) {
                         square.classList.add('last-move-from');
                     }
-                    if (this.engine.lastMove.to.r === r && this.engine.lastMove.to.c === c) {
+                    if (engine.lastMove.to.r === r && engine.lastMove.to.c === c) {
                         square.classList.add('last-move-to');
                     }
                 }
 
                 if (inCheckKingPos && inCheckKingPos.r === r && inCheckKingPos.c === c) {
                     square.classList.add('in-check');
+                }
+
+                // Review marks (§17.12): the played move is green, the best
+                // move is an amber dashed frame. The board never mutates.
+                if (engine.reviewMarks) {
+                    const marks = engine.reviewMarks;
+                    const on = (squareMark, r0, c0) => squareMark &&
+                        squareMark.r === r0 && squareMark.c === c0;
+                    if (marks.played) {
+                        const { from, to } = marks.played;
+                        if (on(from, r, c)) square.classList.add('review-played-from');
+                        if (on(to, r, c)) square.classList.add('review-played-to');
+                    }
+                    if (marks.best) {
+                        const { from, to } = marks.best;
+                        if (on(from, r, c)) square.classList.add('review-best-from');
+                        if (on(to, r, c)) square.classList.add('review-best-to');
+                    }
                 }
 
                 // Hint Highlights
@@ -4517,12 +6315,13 @@ class ChessDurakApp {
                 }
 
                 // Render piece if present
-                const piece = this.engine.board.getPiece(r, c);
+                const piece = engine.board.getPiece(r, c);
                 if (piece) {
                     const pieceEl = renderPieceElement(piece);
 
                     // Check if piece just spawned and hasn't played spawn animation yet
-                    const wasSpawned = this.engine.spawnEvents.some(s => s.r === r && s.c === c);
+                    const spawnEvents = engine.spawnEvents || [];
+                    const wasSpawned = spawnEvents.some(s => s.r === r && s.c === c);
                     if (wasSpawned && !this.animatedPieceIds.has(piece.id)) {
                         pieceEl.classList.add('just-spawned');
                         this.animatedPieceIds.add(piece.id);
@@ -4537,8 +6336,8 @@ class ChessDurakApp {
                 // Hover target vision in Tutorial Mode
                 if (this.gameMode === 'tutorial') {
                     square.addEventListener('mouseenter', () => {
-                        const p = this.engine.board.getPiece(r, c);
-                        if (p && p.color === this.engine.turn) {
+                        const p = engine.board.getPiece(r, c);
+                        if (p && p.color === engine.turn) {
                             this.highlightSuitTargets(p);
                         }
                     });
@@ -4595,6 +6394,8 @@ class ChessDurakApp {
     }
 
     handleSquareClick(r, c) {
+        // The review board is read-only: navigation lives in the dock.
+        if (this.reviewMode) return;
         if (this.isAiThinking) return;
         if (this.engine.pendingSuitOffer) return;
         if (this.engine.isGameOver()) return;
@@ -4853,7 +6654,7 @@ class ChessDurakApp {
         }, 650);
     }
 
-    renderPlayerPanels() {
+    renderPlayerPanels(state = this.engine) {
         const topColor = this.isFlipped ? 'white' : 'black';
         const bottomColor = this.isFlipped ? 'black' : 'white';
 
@@ -4866,7 +6667,8 @@ class ChessDurakApp {
             this.dom.topPlayerStatus,
             this.dom.topReserveCount,
             this.dom.topReserveSlots,
-            this.dom.topCapturesList
+            this.dom.topCapturesList,
+            state
         );
 
         // Bottom Player
@@ -4878,12 +6680,14 @@ class ChessDurakApp {
             this.dom.bottomPlayerStatus,
             this.dom.bottomReserveCount,
             this.dom.bottomReserveSlots,
-            this.dom.bottomCapturesList
+            this.dom.bottomCapturesList,
+            state
         );
     }
 
-    renderPlayerPanel(color, cardEl, avatarEl, nameEl, statusEl, reserveCountEl, reserveSlotsEl, capturesListEl) {
-        const isTurn = this.engine.turn === color;
+    renderPlayerPanel(color, cardEl, avatarEl, nameEl, statusEl, reserveCountEl, reserveSlotsEl, capturesListEl, state = this.engine) {
+        const engine = state;
+        const isTurn = engine.turn === color;
         cardEl.classList.toggle('active-turn', isTurn);
 
         const isWhite = color === 'white';
@@ -4911,7 +6715,7 @@ class ChessDurakApp {
         const isAiSide = aiSide === color;
 
         if (isTurn) {
-            const inCheck = this.engine.status === 'check';
+            const inCheck = engine.status === 'check';
             if (inCheck) {
                 statusEl.textContent = '⚠️ Король под шахом!';
                 statusEl.style.color = '#f43f5e';
@@ -4927,13 +6731,13 @@ class ChessDurakApp {
             statusEl.style.color = 'var(--text-secondary)';
         }
 
-        const delayedForPlayer = (this.engine.delayedSpawns || []).filter(d => d.player === color);
+        const delayedForPlayer = (engine.delayedSpawns || []).filter(d => d.player === color);
         if (delayedForPlayer.length > 0) {
             statusEl.textContent += ` [⏳ ${delayedForPlayer.length} в очереди]`;
         }
 
         // Reserves
-        const reserve = isWhite ? this.engine.whiteReserve : this.engine.blackReserve;
+        const reserve = isWhite ? engine.whiteReserve : engine.blackReserve;
         reserveCountEl.textContent = reserve.length;
         reserveSlotsEl.innerHTML = '';
 
@@ -4961,7 +6765,7 @@ class ChessDurakApp {
         }
 
         // Captures
-        const captures = isWhite ? this.engine.capturedBlack : this.engine.capturedWhite;
+        const captures = isWhite ? engine.capturedBlack : engine.capturedWhite;
         capturesListEl.innerHTML = '';
         captures.forEach(c => {
             const capSpan = document.createElement('span');
@@ -4973,27 +6777,34 @@ class ChessDurakApp {
         });
     }
 
-    renderDeck() {
-        this.dom.deckCounter.textContent = this.engine.deck.length;
+    renderDeck(state = this.engine) {
+        const engine = state;
+        this.dom.deckCounter.textContent = engine.deck.length;
     }
 
     addHistoryEntry(lastMove) {
-        const moveNum = Math.ceil(this.engine.moveHistory.length / 2);
+        const plyIndex = this.engine.moveHistory.length; // 1-based number of the just played half-move
+        const moveNum = Math.ceil(plyIndex / 2);
         const isWhite = lastMove.piece.color === 'white';
 
         if (isWhite) {
             const tr = document.createElement('tr');
+            // Buttons: the history doubles as a review entry point (Tab +
+            // Enter/Space), matching rebuildHistoryTable().
             tr.innerHTML = `
-                <td>${moveNum}.</td>
-                <td><strong>${lastMove.notation}</strong></td>
-                <td id="move-${moveNum}-black">-</td>
+                <td><button type="button" class="history-ply" data-ply="${plyIndex}" aria-label="Разобрать позицию после хода ${plyIndex}">${moveNum}.</button></td>
+                <td><button type="button" class="history-ply" data-ply="${plyIndex}" aria-label="Разобрать: ${lastMove.notation}"><strong>${lastMove.notation}</strong></button></td>
+                <td><button type="button" class="history-ply" data-ply="${plyIndex + 1}" id="move-${moveNum}-black" aria-label="Ход чёрных ещё не сделан">-</button></td>
             `;
             // Newest move goes first: the history is read top-to-bottom.
             this.dom.historyTableBody.prepend(tr);
         } else {
-            const blackTd = document.getElementById(`move-${moveNum}-black`);
-            if (blackTd) {
-                blackTd.innerHTML = `<strong>${lastMove.notation}</strong>`;
+            const blackBtn = document.getElementById(`move-${moveNum}-black`);
+            if (blackBtn) {
+                blackBtn.innerHTML = `<strong>${lastMove.notation}</strong>`;
+                if (typeof blackBtn.setAttribute === 'function') {
+                    blackBtn.setAttribute('aria-label', `Разобрать: ${lastMove.notation}`);
+                }
             }
         }
 
@@ -5007,6 +6818,13 @@ class ChessDurakApp {
     showVictoryModal(title, desc) {
         this.dom.victoryTitle.textContent = title;
         this.dom.victoryDesc.textContent = desc;
+        // The review button is meaningful only for a finished, analysable game.
+        if (this.dom.viewBoardBtn && this.review) {
+            const available = this.review.canOpen() && this.review.hasAnalysablePlies();
+            this.dom.viewBoardBtn.hidden = !available;
+            this.dom.viewBoardBtn.disabled = !available;
+            this.dom.viewBoardBtn.title = available ? '' : 'Нечего разбирать';
+        }
         this.dom.victoryModal.classList.add('open');
     }
 }
