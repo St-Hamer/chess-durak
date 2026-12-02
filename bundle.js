@@ -5129,6 +5129,9 @@ class ChessDurakApp {
         this.difficulty = 'medium';
         this.aiSelectedSide = 'white'; // 'white' | 'black' | 'random'
         this.aiSelectedDiff = 'medium';// 'easy' | 'medium' | 'hard'
+        // «Сырой» выбор стороны для активной ИИ-партии: 'random' здесь
+        // означает, что каждая новая партия бросает жребий заново.
+        this.aiSidePreference = null;  // 'white' | 'black' | 'random' | null
         this.customGameConfig = null;  // Last successfully started custom configuration
 
         // Custom opponent: committed state of the current game
@@ -5338,7 +5341,7 @@ class ChessDurakApp {
             });
         }
 
-        this.dom.newGameBtn.addEventListener('click', () => this.startNewGame());
+        this.dom.newGameBtn.addEventListener('click', () => this.restartGame());
         this.dom.flipBoardBtn.addEventListener('click', () => this.toggleFlipBoard());
         
         this.dom.soundToggleBtn.addEventListener('click', () => {
@@ -5354,7 +5357,7 @@ class ChessDurakApp {
         // Victory modal controls
         this.dom.playAgainBtn.addEventListener('click', () => {
             this.dom.victoryModal.classList.remove('open');
-            this.startNewGame();
+            this.restartGame();
         });
         if (this.dom.closeVictoryBtn) {
             this.dom.closeVictoryBtn.addEventListener('click', () => this.dom.victoryModal.classList.remove('open'));
@@ -5649,7 +5652,7 @@ class ChessDurakApp {
 
             // Show the settings of the active custom AI game, if any.
             if (this.isCustomAiGame()) {
-                this.aiSelectedSide = this.customAiSide;
+                this.aiSelectedSide = this.aiSidePreference || this.customAiSide;
                 this.aiSelectedDiff = this.customAiDifficulty;
             }
         } else {
@@ -5682,6 +5685,18 @@ class ChessDurakApp {
         }
     }
 
+    resolveSide(side) {
+        return side === 'random' ? (Math.random() < 0.5 ? 'white' : 'black') : side;
+    }
+
+    applyStandardAiSide(side) {
+        this.gameMode = side === 'white' ? 'ai-white' : 'ai-black';
+        this.isFlipped = side === 'black';
+        const sideName = side === 'white' ? 'Белые' : 'Чёрные';
+        this.dom.aiStatusTag.textContent =
+            `🤖 ИИ: ${this.getDifficultyLabel(this.difficulty)} (вы: ${sideName})`;
+    }
+
     startStandardAiGame() {
         this.dom.aiSettingsModal.classList.remove('open');
         this.dom.aiSettingsModal.classList.remove('modal-stacked');
@@ -5691,22 +5706,9 @@ class ChessDurakApp {
         this.setActiveModeBtn(this.dom.modeAiBtn);
         this.difficulty = this.aiSelectedDiff;
 
-        let chosenSide = this.aiSelectedSide;
-        if (chosenSide === 'random') {
-            chosenSide = Math.random() < 0.5 ? 'white' : 'black';
-        }
+        this.aiSidePreference = this.aiSelectedSide;
+        this.applyStandardAiSide(this.resolveSide(this.aiSelectedSide));
 
-        if (chosenSide === 'white') {
-            this.gameMode = 'ai-white';
-            this.isFlipped = false;
-        } else {
-            this.gameMode = 'ai-black';
-            this.isFlipped = true;
-        }
-
-        const sideName = chosenSide === 'white' ? 'Белые' : 'Чёрные';
-        this.dom.aiStatusTag.textContent =
-            `🤖 ИИ: ${this.getDifficultyLabel(this.difficulty)} (вы: ${sideName})`;
         this.dom.aiActiveStatus.style.display = 'flex';
         this.dom.tutorialCard.style.display = 'none';
 
@@ -5728,14 +5730,10 @@ class ChessDurakApp {
             return;
         }
 
-        let chosenSide = this.aiSelectedSide;
-        if (chosenSide === 'random') {
-            chosenSide = Math.random() < 0.5 ? 'white' : 'black';
-        }
-
         const result = this.startNewGame(config, {
             opponent: 'ai',
-            aiSide: chosenSide,
+            aiSide: this.resolveSide(this.aiSelectedSide),
+            aiSidePreference: this.aiSelectedSide,
             aiDifficulty: this.aiSelectedDiff
         });
 
@@ -5753,6 +5751,25 @@ class ChessDurakApp {
         this.dom.customSettingsModal.classList.remove('modal-behind');
         this.aiModalContext = 'standard';
         this.aiModalReturnToCustom = false;
+    }
+
+    /**
+     * «Новая игра» и «Играть снова»: та же партия, но жребий — заново.
+     * Явно выбранная сторона сохраняется, туториал и хотсит не затрагиваются.
+     */
+    restartGame() {
+        const standardAi = this.gameMode === 'ai-white' || this.gameMode === 'ai-black';
+        const customAi = this.isCustomAiGame();
+        if (this.aiSidePreference === 'random' && (standardAi || customAi)) {
+            const side = this.resolveSide('random');
+            if (standardAi) {
+                this.applyStandardAiSide(side);
+            } else {
+                // isFlipped и тег обновит startNewGame().
+                this.customAiSide = side;
+            }
+        }
+        this.startNewGame();
     }
 
     returnToCustomSettings(message) {
@@ -6144,6 +6161,13 @@ class ChessDurakApp {
             this.customOpponent = opponent;
 
             if (opponent === 'ai') {
+                // Remember the raw choice so a rematch can re-roll «Случайно».
+                if (customOptions && customOptions.aiSidePreference) {
+                    this.aiSidePreference = customOptions.aiSidePreference;
+                } else if (customOptions && customOptions.aiSide) {
+                    this.aiSidePreference = customOptions.aiSide;
+                }
+
                 // customAiSide is the human player's side, so the AI takes the
                 // opposite color and the board is flipped when the human is black.
                 let aiSide = (customOptions && customOptions.aiSide)
@@ -6767,14 +6791,38 @@ class ChessDurakApp {
         // Captures
         const captures = isWhite ? engine.capturedBlack : engine.capturedWhite;
         capturesListEl.innerHTML = '';
-        captures.forEach(c => {
-            const capSpan = document.createElement('span');
-            capSpan.className = 'capture-item';
-            const suitInfo = c.suit ? SUITS[c.suit] : null;
-            const sym = suitInfo ? suitInfo.symbol : '';
-            capSpan.innerHTML = `<strong>${c.type}</strong><span style="color:${suitInfo ? suitInfo.color : '#fff'}">${sym}</span>`;
-            capturesListEl.appendChild(capSpan);
-        });
+
+        // Map сохраняет порядок вставки — это и есть хронология первого взятия.
+        const byType = new Map();
+        for (const c of captures) {
+            let suits = byType.get(c.type);
+            if (!suits) {
+                suits = new Map();
+                byType.set(c.type, suits);
+            }
+            const suitKey = c.suit || '';
+            suits.set(suitKey, (suits.get(suitKey) || 0) + 1);
+        }
+
+        for (const [type, suits] of byType) {
+            const chip = document.createElement('span');
+            chip.className = 'capture-item';
+
+            const parts = [];
+            const titleParts = [];
+            for (const [suitKey, count] of suits) {
+                const info = suitKey ? SUITS[suitKey] : null;
+                titleParts.push(`${info ? info.name : 'без масти'}${count > 1 ? ` ×${count}` : ''}`);
+                if (!info) continue; // без масти: пустой span не нужен, всё есть в title
+
+                const counter = count > 1 ? `<span class="capture-count">${count}</span>` : '';
+                parts.push(`<span class="capture-suit" style="color:${info.color}">${info.symbol}${counter}</span>`);
+            }
+
+            chip.innerHTML = `<strong>${type}</strong>${parts.join('')}`;
+            chip.title = `${PIECE_NAMES[type]}: ${titleParts.join(', ')}`;
+            capturesListEl.appendChild(chip);
+        }
     }
 
     renderDeck(state = this.engine) {
