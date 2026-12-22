@@ -223,9 +223,19 @@ function getDefaultGameConfig() {
 function normalizeGameConfig(config = null) {
     const selection = normalizeDeckSelection(config);
     const maxBank = getMaxBankSize(selection);
-    const bankSize = config && Number.isFinite(config.bankSize)
-        ? Math.trunc(config.bankSize)
-        : maxBank;
+    // A missing `bankSize` property means the default maximum bank. If the
+    // property is present, it must be a finite number; otherwise a typo or a
+    // wrong type would silently turn into the maximum bank (M22/B1).
+    const hasBankSize = config != null &&
+        Object.prototype.hasOwnProperty.call(config, 'bankSize');
+    let bankSize = maxBank;
+    if (hasBankSize) {
+        const rawBank = config.bankSize;
+        if (typeof rawBank !== 'number' || !Number.isFinite(rawBank)) {
+            throw new Error('Размер банка должен быть числом.');
+        }
+        bankSize = Math.trunc(rawBank);
+    }
     return {
         suits: [...selection.suits],
         pieces: [...selection.pieces],
@@ -895,6 +905,13 @@ function renderPieceElement(piece) {
 /**
  * Chess Durak - Board representation and coordinate helpers
  */
+function shuffleInPlace(items) {
+    for (let i = items.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [items[i], items[j]] = [items[j], items[i]];
+    }
+    return items;
+}
 class Board {
     constructor() {
         // 8x8 grid, 0=Rank 8 (Black side), 7=Rank 1 (White side)
@@ -996,8 +1013,8 @@ class Board {
             const lightCols = isWhite ? [1, 3, 5, 7] : [0, 2, 6];
             const darkCols = isWhite ? [0, 2, 6] : [1, 3, 5, 7];
 
-            const availLight = [...lightCols].sort(() => Math.random() - 0.5);
-            const availDark = [...darkCols].sort(() => Math.random() - 0.5);
+            const availLight = shuffleInPlace([...lightCols]);
+            const availDark = shuffleInPlace([...darkCols]);
 
             const lightBishops = pieces.filter(p => p.type === 'B' && p.squareColor === 'light');
             const darkBishops = pieces.filter(p => p.type === 'B' && p.squareColor === 'dark');
@@ -1012,7 +1029,7 @@ class Board {
                 this.setPiece(row, col, b);
             }
 
-            const remainingCols = [...availLight, ...availDark].sort(() => Math.random() - 0.5);
+            const remainingCols = shuffleInPlace([...availLight, ...availDark]);
             for (const p of otherPieces) {
                 const col = remainingCols.pop();
                 this.setPiece(row, col, p);
@@ -1978,6 +1995,11 @@ class GameEngine extends GameState {
         this.snapshots = [];     // State snapshots for undo
         this.positionHistory = {}; // Key -> count for threefold repetition
         this.startingPoints = 0; // Total starting points per player
+        // Unresolved threefold repetition: makeMove() blocks further moves
+        // until the controller calls resolveRepetition(). Once declined the
+        // offer is not raised again for the rest of the game.
+        this.pendingRepetition = false;
+        this.repetitionDeclined = false;
     }
 
     /**
@@ -2002,7 +2024,7 @@ class GameEngine extends GameState {
         // Keep exactly the requested number of bank cards. The remaining deck
         // is already shuffled, so truncation is a random subset.
         if (deck.length < gameConfig.bankSize) {
-            throw new Error('Р’ РєРѕР»РѕРґРµ РЅРµРґРѕСЃС‚Р°С‚РѕС‡РЅРѕ РєР°СЂС‚ РґР»СЏ РІС‹Р±СЂР°РЅРЅРѕРіРѕ СЂР°Р·РјРµСЂР° Р±Р°РЅРєР°.');
+            throw new Error('В колоде недостаточно карт для выбранного размера банка.');
         }
         if (deck.length > gameConfig.bankSize) {
             for (let i = deck.length - 1; i > 0; i--) {
@@ -2033,6 +2055,8 @@ class GameEngine extends GameState {
         this.suitsResolved = false;
         this.suitsReset = false;
         this.pendingSuitOffer = false;
+        this.pendingRepetition = false;
+        this.repetitionDeclined = false;
         this.rng = new SeededRng((Math.random() * 0x100000000) >>> 0);
 
         const initialKey = this.getPositionKey();
@@ -2085,6 +2109,8 @@ class GameEngine extends GameState {
         this.suitsResolved = !!prev.suitsResolved;
         this.suitsReset = !!prev.suitsReset;
         this.pendingSuitOffer = !!prev.pendingSuitOffer;
+        this.pendingRepetition = !!prev.pendingRepetition;
+        this.repetitionDeclined = !!prev.repetitionDeclined;
         this.rng = prev.rng && typeof prev.rng.clone === 'function'
             ? prev.rng.clone()
             : prev.rng;
@@ -2100,6 +2126,9 @@ class GameEngine extends GameState {
     makeMove(fromR, fromC, toR, toC, promotionChoice = null) {
         if (this.pendingSuitOffer) {
             return { success: false, reason: 'Pending suit offer' };
+        }
+        if (this.pendingRepetition) {
+            return { success: false, reason: 'Pending repetition decision' };
         }
         if (this.isGameOver()) {
             return { success: false, reason: 'Game over' };
@@ -2143,6 +2172,8 @@ class GameEngine extends GameState {
             suitsResolved: this.suitsResolved,
             suitsReset: this.suitsReset,
             pendingSuitOffer: this.pendingSuitOffer,
+            pendingRepetition: this.pendingRepetition,
+            repetitionDeclined: this.repetitionDeclined,
             rng: this.rng && typeof this.rng.clone === 'function' ? this.rng.clone() : this.rng
         });
 
@@ -2202,6 +2233,7 @@ class GameEngine extends GameState {
         const currentPosKey = this.getPositionKey();
         this.positionHistory[currentPosKey] = (this.positionHistory[currentPosKey] || 0) + 1;
         const isThreefold = this.positionHistory[currentPosKey] >= 3;
+        this.pendingRepetition = isThreefold && !this.repetitionDeclined;
 
         return {
             success: true,
@@ -2211,6 +2243,32 @@ class GameEngine extends GameState {
             threefold: isThreefold,
             suitDrawOffer: false,
             positionKey: currentPosKey
+        };
+    }
+
+    /**
+     * Resolves a pending threefold repetition. Accepting ends the game as a
+     * draw; declining keeps it going and silences the offer until the end of
+     * the game. The engine never decides this on its own: makeMove() only
+     * records `pendingRepetition` and blocks further moves until this runs.
+     */
+    resolveRepetition(accepted) {
+        if (!this.pendingRepetition) {
+            return { success: false, reason: 'No pending repetition' };
+        }
+        this.pendingRepetition = false;
+        if (accepted) {
+            this.status = 'repetition';
+            this.winner = 'draw';
+            this.drawReason = 'repetition';
+        } else {
+            this.repetitionDeclined = true;
+        }
+        return {
+            success: true,
+            accepted: !!accepted,
+            status: this.status,
+            winner: this.winner
         };
     }
 
@@ -2396,6 +2454,9 @@ class ChessDurakAI {
      * - `maxDepth`, `softMs`, `hardMs`: per-call search budget overrides;
      * - `collectScores`: also return the exact score of every root move of the
      *   last completed iteration (disables root alpha pruning);
+     * - `focusPromotion`: review hint `{ type, suit, from?, to? }`; the played
+     *   promotion is scored first across all promotion moves when
+     *   `collectScores` expands promotion alternatives;
      * - `shouldStop`: external cancellation callback, checked between root
      *   moves and inside `timeUp()`.
      */
@@ -2408,6 +2469,11 @@ class ChessDurakAI {
             ? options.state
             : this.engine;
         const root = source.cloneState();
+        if (root.turn !== color) {
+            throw new Error(
+                `findBestMove: color ${color} does not match position turn ${root.turn}`
+            );
+        }
         const legalMoves = GameRules.getAllLegalMoves(root.board, color);
         if (legalMoves.length === 0) return null;
 
@@ -2418,11 +2484,16 @@ class ChessDurakAI {
             // The call order is kept identical to the original bot so an
             // injected RNG reproduces its baseline behaviour.
             const captures = legalMoves.filter(m => m.isCapture);
+            const pick = list => {
+                const value = rand();
+                const unit = Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0;
+                return list[Math.min(list.length - 1, Math.floor(unit * list.length))];
+            };
             let chosenMove = null;
             if (captures.length > 0 && rand() < 0.7) {
-                chosenMove = captures[Math.floor(rand() * captures.length)];
+                chosenMove = pick(captures);
             } else {
-                chosenMove = legalMoves[Math.floor(rand() * legalMoves.length)];
+                chosenMove = pick(legalMoves);
             }
             if (chosenMove) {
                 chosenMove.promotionChoice = this.getPromotionChoice(source, chosenMove, color);
@@ -2446,21 +2517,34 @@ class ChessDurakAI {
             : (isHard ? 1500 : 800);
         const hardMs = Number.isFinite(options.hardMs)
             ? Math.max(softMs, options.hardMs)
-            : (isHard ? 2000 : 800);
+            : Math.max(softMs, isHard ? 2000 : 800);
         const collectScores = options.collectScores === true;
         this._shouldStop = typeof options.shouldStop === 'function'
             ? options.shouldStop
             : null;
         const start = Date.now();
 
+        // Review expands promotions *after* the base iteration. Reserve a
+        // slice of the hard budget for that expansion while promotions exist:
+        // otherwise a dense root can consume the whole deadline and the
+        // played variant would never be scored (M13/D1–D2).
+        const hasPromotion = collectScores &&
+            legalMoves.some(move => this.isPromotionMove(root, move, color));
+        const promotionReserveMs = hasPromotion
+            ? Math.min(800, Math.max(0, Math.floor((hardMs - softMs) * 0.5)))
+            : 0;
+
         this.softDeadline = start + softMs;
-        this.searchDeadline = start + hardMs;
+        this.searchDeadline = start + hardMs - promotionReserveMs;
         this._nodes = 0;
         this._searchNodes = 0;
         this._maxPly = 0;
         this.searchAborted = false;
         this.isHard = isHard;
         this.useTT = options.useTT !== false;
+        // Without a deterministic RNG the spawn columns are not reproducible,
+        // so reusing TT entries across branches would be unsound.
+        if (!root.rng || typeof root.rng.state !== 'number') this.useTT = false;
         this.rand = rand;
         this.killers = [];
         this.history.fill(0);
@@ -2470,7 +2554,26 @@ class ChessDurakAI {
         // medium noise and never consumes the state RNG.
         const orderedMoves = this.orderMoves(root, legalMoves, color, isHard, 0, null);
 
-        let bestMove = null;
+        // Root candidates are legal moves. The iterative deepening runs over
+        // one candidate per legal move, so promotion variants do not reduce
+        // the reached depth. In review mode (`collectScores`) the alternatives
+        // are evaluated after the last completed depth in
+        // `expandPromotionScores()` — same depth, independent TT (M13/R1+R2+R3).
+        const rootCandidates = [];
+        for (const move of orderedMoves) {
+            const promotion = collectScores
+                ? this.getPromotionChoice(root, move, color)
+                : null;
+            rootCandidates.push({
+                move,
+                // The base promotion choice is the AI's Q/suit; alternatives
+                // are added as extra root scores below. `undefined` means
+                // "decide inside the loop" for the game path.
+                promotionChoice: collectScores ? promotion : undefined
+            });
+        }
+
+        let bestCandidate = null;
         let bestScore = -Infinity;
         let depthCompleted = 0;
         let previousIterationMs = 0;
@@ -2498,7 +2601,7 @@ class ChessDurakAI {
             let completed = true;
             const scoreByMove = new Map();
 
-            for (const move of orderedMoves) {
+            for (const candidate of rootCandidates) {
                 // An already started iteration runs until the hard deadline;
                 // the soft deadline only decides whether a new depth starts.
                 if (Date.now() >= this.searchDeadline) {
@@ -2522,8 +2625,11 @@ class ChessDurakAI {
                 // A single root move may block the event loop until it either
                 // finishes or reaches the hard search deadline; there is no
                 // per-move time-slice, so no started work is thrown away.
+                const move = candidate.move;
                 const state = root.cloneState();
-                const promotionChoice = this.getPromotionChoice(state, move, color);
+                const promotionChoice = candidate.promotionChoice !== undefined
+                    ? candidate.promotionChoice
+                    : this.getPromotionChoice(state, move, color);
                 const core = state.applyMoveCore(
                     move.from.r, move.from.c,
                     move.to.r, move.to.c,
@@ -2563,15 +2669,15 @@ class ChessDurakAI {
                     break;
                 }
 
-                scoreByMove.set(move, score);
+                scoreByMove.set(candidate, score);
                 if (iterationBest === null || score > iterationScore) {
                     iterationScore = score;
-                    iterationBest = move;
+                    iterationBest = candidate;
                 }
             }
 
             if (iterationBest && completed && !this.searchAborted) {
-                bestMove = iterationBest;
+                bestCandidate = iterationBest;
                 bestScore = iterationScore;
                 depthCompleted = depth;
                 previousIterationMs = Date.now() - iterationStart;
@@ -2581,14 +2687,18 @@ class ChessDurakAI {
                 // collectScores searches the root with a full window.
                 if (collectScores) {
                     completedScores = [];
-                    for (const [move, moveScore] of scoreByMove) {
-                        completedScores.push({ move, score: moveScore });
+                    for (const [candidate, moveScore] of scoreByMove) {
+                        completedScores.push({
+                            move: candidate.move,
+                            promotionChoice: candidate.promotionChoice,
+                            score: moveScore
+                        });
                     }
                     completedScores.sort((a, b) => b.score - a.score);
                 }
 
                 // Search the most promising root moves first at the next depth.
-                orderedMoves.sort(
+                rootCandidates.sort(
                     (a, b) => scoreByMove.get(b) - scoreByMove.get(a)
                 );
             }
@@ -2601,10 +2711,55 @@ class ChessDurakAI {
             }
         }
 
-        const finalMove = bestMove || orderedMoves[0] || legalMoves[0];
+        // Review mode: the base root list is one candidate per legal move, so
+        // iterative deepening keeps the same reached depth as before M13.
+        // Every promotion is then expanded into type × active suit at that
+        // exact depth with an independent table. A slice of the hard budget is
+        // reserved for this expansion; the played choice is scored first
+        // globally and the AI's base entry is kept, so a completed review
+        // always has both even if the base root used the whole budget.
+        if (collectScores && completedScores && depthCompleted > 0) {
+            // Return the reserved slice to the expansion. The root either
+            // completed its depth before this deadline or was cut short; in
+            // both cases the already collected scores are valid at
+            // `depthCompleted`.
+            // The root may have aborted its last (incomplete) iteration after
+            // recording the previous depth. That flag is stale for the
+            // expansion; a real cancel re-fires in `timeUp()`.
+            this.searchAborted = false;
+            if (promotionReserveMs > 0) {
+                this.searchDeadline = start + hardMs;
+            }
+            const hint = options.focusPromotion;
+            const focus = hint && hint.type
+                ? {
+                    type: hint.type,
+                    suit: hint.suit || null,
+                    from: hint.from ? { r: hint.from.r, c: hint.from.c } : null,
+                    to: hint.to ? { r: hint.to.r, c: hint.to.c } : null
+                }
+                : null;
+            completedScores = this.expandPromotionScores(
+                root, completedScores, depthCompleted, color, isHard, focus);
+            if (completedScores[0]) {
+                bestCandidate = {
+                    move: completedScores[0].move,
+                    promotionChoice: completedScores[0].promotionChoice
+                };
+                bestScore = completedScores[0].score;
+            }
+        }
+
+        const finalMove = (bestCandidate && bestCandidate.move) ||
+            orderedMoves[0] || legalMoves[0];
         if (finalMove) {
-            const promotionChoice = this.getPromotionChoice(source, finalMove, color);
-            if (promotionChoice) finalMove.promotionChoice = promotionChoice;
+            // A review candidate carries its explicit choice (possibly an
+            // underpromotion); the game path still lets the engine pick Q.
+            const chosenPromotion = bestCandidate &&
+                bestCandidate.promotionChoice !== undefined
+                ? bestCandidate.promotionChoice
+                : this.getPromotionChoice(source, finalMove, color);
+            if (chosenPromotion) finalMove.promotionChoice = chosenPromotion;
         }
 
         this.lastStats = {
@@ -2614,7 +2769,8 @@ class ChessDurakAI {
             nodes: this._searchNodes,
             timeMs: Date.now() - start,
             score: bestScore,
-            aborted: this.searchAborted
+            aborted: this.searchAborted,
+            promotionReserveMs
         };
 
         if (!finalMove) return null;
@@ -2726,11 +2882,26 @@ class ChessDurakAI {
             }
 
             // Check priority: make/undo on the shared board, no clone.
+            // Promotions: Q covers R/B checks, and N covers knight-only checks.
             if (attacker) {
                 const captured = board.removePiece(m.to.r, m.to.c);
                 board.removePiece(m.from.r, m.from.c);
-                board.setPiece(m.to.r, m.to.c, attacker);
-                const givesCheck = GameRules.isKingInCheck(board, oppColor);
+                const isPromotion = attacker.type === 'P' && m.to.r === promoRank;
+                let givesCheck = false;
+                if (isPromotion) {
+                    for (const promoType of ['Q', 'N']) {
+                        board.setPiece(m.to.r, m.to.c, {
+                            ...attacker, type: promoType, suit: null, squareColor: null
+                        });
+                        if (GameRules.isKingInCheck(board, oppColor)) {
+                            givesCheck = true;
+                            break;
+                        }
+                    }
+                } else {
+                    board.setPiece(m.to.r, m.to.c, attacker);
+                    givesCheck = GameRules.isKingInCheck(board, oppColor);
+                }
                 board.removePiece(m.to.r, m.to.c);
                 board.setPiece(m.from.r, m.from.c, attacker);
                 if (captured) board.setPiece(m.to.r, m.to.c, captured);
@@ -2827,7 +2998,26 @@ class ChessDurakAI {
             mix(SQUARE_CODES[delayed.piece.squareColor] || 0);
         }
 
-        return h1.toString(36) + ':' + h2.toString(36);
+        // A position that can still reach threefold repetition is not
+        // equivalent to one that cannot: the parent's score depends on the
+        // repetition counters. Counts of 1 are covered by the ply horizon, so
+        // only "hot" entries (>= 2) enter the key.
+        const history = state.positionHistory || {};
+        const hot = [];
+        for (const key in history) {
+            const count = history[key];
+            if (count >= 2) hot.push([key, count]);
+        }
+        hot.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+        const suffix = hot.length ? '|H' + JSON.stringify(hot) : '';
+
+        // Spawn columns depend on the RNG state, so equal boards/decks with
+        // different RNG states are not interchangeable TT entries.
+        if (state.rng && typeof state.rng.state === 'number') {
+            mix(state.rng.state >>> 0);
+        }
+
+        return h1.toString(36) + ':' + h2.toString(36) + suffix;
     }
 
     storeTT(key, depth, score, bound, bestMove, ply) {
@@ -2879,6 +3069,130 @@ class ChessDurakAI {
             type: 'Q',
             suit: this.getBestPromotionSuit(state, color === 'white' ? 'black' : 'white')
         };
+    }
+
+    /**
+     * Re-scores every promotion root move as type × active suit at the depth
+     * the base iteration completed. All variants share one depth and one
+     * budget; each is searched with a fresh table like the base root moves.
+     * The played choice (from review) is scored first across *all* promotion
+     * moves, then the remaining variants. The base entry of every promotion
+     * is already exact at this depth and is kept, so the AI's own choice is
+     * always present. If the hard deadline or a cancel stops the expansion,
+     * the already scored same-depth variants are kept and the base entry
+     * remains for anything unscored — no depth mixing (M13/D1–D3).
+     */
+    expandPromotionScores(root, completedScores, depth, color, isHard, focus = null) {
+        const suits = root.suitsReset ? [null] : root.getActiveSuits();
+        const promotions = [];
+        const expanded = [];
+        for (const entry of completedScores) {
+            if (this.isPromotionMove(root, entry.move, color)) {
+                promotions.push(entry);
+            } else {
+                expanded.push(entry);
+            }
+        }
+        if (promotions.length === 0) return completedScores;
+
+        const choiceKey = choice => `${choice.type}/${choice.suit || ''}`;
+        const seenByEntry = new Map();
+        const seenFor = entry => {
+            let seen = seenByEntry.get(entry);
+            if (!seen) {
+                seen = new Set();
+                seenByEntry.set(entry, seen);
+            }
+            return seen;
+        };
+
+        // Base entries are exact at `depth`; include them without paying for
+        // the same search again. This also guarantees the AI's own choice.
+        for (const entry of promotions) {
+            const base = entry.promotionChoice || { type: 'Q', suit: null };
+            const choice = { type: base.type, suit: base.suit || null };
+            seenFor(entry).add(choiceKey(choice));
+            expanded.push({
+                move: entry.move,
+                promotionChoice: choice,
+                score: entry.score
+            });
+        }
+
+        // The played promotion is the first *new* search, regardless of where
+        // its root entry happened to land in the sorted base scores (D2).
+        const focusEntry = focus
+            ? (focus.from && focus.to
+                ? promotions.find(entry => sameMove(entry.move, focus))
+                : promotions[0])
+            : null;
+        const tasks = [];
+        if (focusEntry && focus) {
+            tasks.push({
+                entry: focusEntry,
+                choice: { type: focus.type, suit: focus.suit || null }
+            });
+        }
+        for (const entry of promotions) {
+            for (const type of ['Q', 'N', 'R', 'B']) {
+                for (const suit of suits) {
+                    tasks.push({ entry, choice: { type, suit } });
+                }
+            }
+        }
+
+        for (const task of tasks) {
+            if (this.searchAborted) break;
+            const seen = seenFor(task.entry);
+            const key = choiceKey(task.choice);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const score = this.scoreRootCandidate(
+                root, task.entry.move, task.choice, depth, color, isHard);
+            if (score === null) break;
+            expanded.push({
+                move: task.entry.move,
+                promotionChoice: { type: task.choice.type, suit: task.choice.suit },
+                score
+            });
+        }
+
+        expanded.sort((a, b) => b.score - a.score);
+        return expanded;
+    }
+
+    /**
+     * One root candidate at an already fixed depth: apply, resolve terminal
+     * states, then mini-max. A promotion keeps the same +1 root extension as
+     * the main loop. `null` means the search aborted.
+     */
+    scoreRootCandidate(root, move, promotionChoice, depth, color, isHard) {
+        const state = root.cloneState();
+        let core;
+        try {
+            core = state.applyMoveCore(
+                move.from.r, move.from.c,
+                move.to.r, move.to.c,
+                promotionChoice,
+                { trackRepetition: true });
+        } catch (error) {
+            return null;
+        }
+        if (state.status === 'checkmate') {
+            return state.winner === color ? MATE : -MATE;
+        }
+        if (state.status === 'stalemate' || state.status === 'repetition') {
+            return 0;
+        }
+        const rootExtension = core.isPromotion ? 1 : 0;
+        this.searchAborted = false;
+        this.tt = new Map();
+        const score = this.minimax(
+            state, depth - 1 + rootExtension,
+            -Infinity, Infinity,
+            color, state.turn, isHard, 1, core.opponentMoves, rootExtension
+        );
+        return this.searchAborted ? null : score;
     }
 
     /**
@@ -2941,7 +3255,10 @@ class ChessDurakAI {
             if (entry.depth >= depth) {
                 let score = entry.score;
                 if (score > MATE_THRESHOLD || score < -MATE_THRESHOLD) {
-                    score += entry.ply - ply;
+                    // A win found later is cheaper; a loss found later is
+                    // closer to zero. The correction sign therefore depends
+                    // on the side of the mate score.
+                    score += score > 0 ? entry.ply - ply : ply - entry.ply;
                 }
                 if (entry.bound === 'exact') return score;
                 if (entry.bound === 'lower') {
@@ -3461,6 +3778,14 @@ const REVIEW_PROFILE = Object.freeze({
     seed: 0x5EED
 });
 
+/**
+ * Extra time for one retry of the played-move search. A dense reply position
+ * can hit the hard deadline even though the played reference is the only
+ * missing value; the retry then finishes the same depth (M13/D8). The normal
+ * profile stays 1500/3000.
+ */
+const PLAYED_RETRY_MS = 1500;
+
 /** Quality badges (spec §4.3). Icons never rely on colour alone. */
 const REVIEW_BADGES = Object.freeze({
     best: { key: 'best', icon: '★', label: 'Лучший ход' },
@@ -3626,6 +3951,122 @@ function formatScore(cp) {
     const value = cp / 100;
     const sign = value > 0 ? '+' : (value < 0 ? '−' : '');
     return `${sign}${Math.abs(value).toFixed(2)}`;
+}
+
+/* ---------------------------------------------------------- evaluation bar */
+
+/** Scale of the logistic evaluation bar (500 cp ≈ 73/27). */
+const EVAL_BAR_SCALE = 500;
+
+/** White share for a centipawn score: mate = 100/0, otherwise clamped 1..99. */
+function evalPointsFromWhiteCp(cp, mateThreshold, scale = EVAL_BAR_SCALE) {
+    if (!Number.isFinite(cp)) return null;
+    if (Number.isFinite(mateThreshold) && Math.abs(cp) >= mateThreshold) {
+        return cp > 0 ? 100 : 0;
+    }
+    const raw = 100 / (1 + Math.exp(-cp / scale));
+    return Math.min(99, Math.max(1, Math.round(raw)));
+}
+
+/** Terminal position always shows the actual result, never a search score. */
+function evalTerminalPoints(session) {
+    const result = session && session.result;
+    if (!result || !result.winner) return null;
+    if (result.winner === 'draw') return 50;
+    if (result.winner === 'white') return 100;
+    if (result.winner === 'black') return 0;
+    return null;
+}
+
+/**
+ * Explicit evaluation of the position after each half-move, as White points.
+ * Node 0 is always the synthetic 50/50 start. `null` means no trustworthy
+ * evaluation yet (pending, missing or error record).
+ */
+function evalExplicitPoints(session, analysis, mateThreshold, scale = EVAL_BAR_SCALE) {
+    const plies = session && Array.isArray(session.plies) ? session.plies : [];
+    const n = plies.length;
+    const points = new Array(n + 1).fill(null);
+    points[0] = 50;
+    if (n === 0) return points;
+    const terminal = evalTerminalPoints(session);
+    const getRecord = index => (analysis && typeof analysis.get === 'function')
+        ? analysis.get(index)
+        : null;
+    for (let i = 0; i < n; i++) {
+        const ply = plies[i];
+        const node = i + 1;
+        // The final node shows the actual result, even when the last record
+        // is an error or carries a stale/surprising score.
+        if (node === n && terminal !== null) {
+            points[node] = terminal;
+            continue;
+        }
+        const rec = getRecord(i);
+        if (session.mode === 'ai' && ply.color !== session.humanColor) {
+            // An AI move is evaluated by the human's search on the position
+            // after it: the next human ply's bestScore is the value before
+            // that human moves. No separate search is needed.
+            const next = plies[i + 1];
+            const nextRec = next ? getRecord(i + 1) : null;
+            if (next && next.color === session.humanColor &&
+                nextRec && !nextRec.error && Number.isFinite(nextRec.bestScore)) {
+                const cp = next.color === 'white' ? nextRec.bestScore : -nextRec.bestScore;
+                points[node] = evalPointsFromWhiteCp(cp, mateThreshold, scale);
+            }
+            continue;
+        }
+        if (rec && !rec.error && Number.isFinite(rec.playedScore)) {
+            const cp = ply.color === 'white' ? rec.playedScore : -rec.playedScore;
+            points[node] = evalPointsFromWhiteCp(cp, mateThreshold, scale);
+        }
+    }
+    return points;
+}
+
+/**
+ * Carry-forward display rating plus per-move mover-perspective delta.
+ * A delta is defined only when both adjacent positions have explicit values.
+ */
+function evalSeries(session, analysis, mateThreshold, scale = EVAL_BAR_SCALE) {
+    const plies = session && Array.isArray(session.plies) ? session.plies : [];
+    const n = plies.length;
+    const explicit = evalExplicitPoints(session, analysis, mateThreshold, scale);
+    const white = new Array(n + 1).fill(50);
+    let last = 50;
+    for (let j = 0; j <= n; j++) {
+        if (explicit[j] !== null) last = explicit[j];
+        white[j] = last;
+    }
+    const deltas = new Array(n).fill(null);
+    for (let i = 0; i < n; i++) {
+        if (explicit[i] === null || explicit[i + 1] === null) continue;
+        const change = explicit[i + 1] - explicit[i];
+        if (change === 0) {
+            deltas[i] = 0;
+        } else {
+            deltas[i] = plies[i].color === 'white' ? change : -change;
+        }
+    }
+    return { explicit, white, deltas };
+}
+
+/** `(+5)`, `(−7)`, `(0)`, `(—)` text content (U+2212 for the minus sign). */
+function formatEvalDelta(delta) {
+    if (delta === null || delta === undefined || !Number.isFinite(delta)) return '—';
+    if (delta === 0) return '0';
+    return delta > 0 ? `+${delta}` : `−${Math.abs(delta)}`;
+}
+
+/** Spoken wording of a move's evaluation delta for row aria-labels. */
+function formatEvalDeltaAria(delta) {
+    if (delta === null || delta === undefined || !Number.isFinite(delta)) {
+        return 'изменение оценки не рассчитано';
+    }
+    if (delta === 0) return 'оценка не изменилась';
+    return delta > 0
+        ? `оценка игрока выросла на ${delta}`
+        : `оценка игрока снизилась на ${Math.abs(delta)}`;
 }
 
 /** Spelling of `+`/`#` for screen readers («шах»/«мат», not «плюс»/«решётка»). */
@@ -3991,6 +4432,10 @@ class ReviewController {
         this.current = 0;
         this.running = false;
         this.cancelled = false;
+        // Per-pass state (M18/F4). Each analysis pass owns a `run`; a delayed
+        // result can only write to the session it captured and `dispose()`
+        // cancels the run itself instead of reviving it through `cancelled`.
+        this.activeRun = null;
         this.reopenVictory = false;
         this.openSource = 'victory';
         this.closed = false;
@@ -3999,12 +4444,20 @@ class ReviewController {
         // Режим, из которого переключились: отмена пересчёта возвращает его
         // вместе с готовым кэшем (spec §17.10.4).
         this.modeSwitchFrom = null;
+        // Evaluation-bar observers and contrast animation state.
+        this.evalObserver = null;
+        this.evalResizeHandler = null;
+        this.evalObserved = false;
+        this.evalRafId = null;
+        this.evalToneGeneration = 0;
+        this.evalFontToken = null;
 
         this.doc = app && app.dom && app.dom.board
             ? app.dom.board.ownerDocument
             : (typeof document !== 'undefined' ? document : null);
         this.refs = this.collectRefs();
         this.bind();
+        this.observeEvalBar();
     }
 
     collectRefs() {
@@ -4018,6 +4471,11 @@ class ReviewController {
             cancelBtn: get('reviewCancelBtn'),
             dock: get('reviewDock'),
             result: get('reviewResult'),
+            eval: get('reviewEval'),
+            evalTrack: get('reviewEvalTrack'),
+            evalWhite: get('reviewEvalWhite'),
+            evalWhiteScore: get('reviewEvalWhiteScore'),
+            evalBlackScore: get('reviewEvalBlackScore'),
             timeline: get('reviewTimeline'),
             counter: get('reviewCounter'),
             currentCard: get('reviewCurrent'),
@@ -4213,15 +4671,20 @@ class ReviewController {
         return queue;
     }
 
-    countDone(queue) {
-        if (!this.session) return 0;
-        return queue.filter(index => this.session.analysis.has(index)).length;
+    countDone(queue, session = this.session) {
+        if (!session) return 0;
+        return queue.filter(index => session.analysis.has(index)).length;
     }
 
     /* -------------------------------------------------------------- public */
 
     open(startPly = null, source = null) {
         if (!this.canOpen()) return false;
+        // The review replaces the victory screen; never leave it stacked.
+        const victory = this.app && this.app.dom ? this.app.dom.victoryModal : null;
+        if (victory && typeof this.app.closeModal === 'function') {
+            this.app.closeModal(victory, { returnFocus: false });
+        }
         this.startPly = (startPly === null || startPly === undefined)
             ? null
             : Number(startPly);
@@ -4231,6 +4694,7 @@ class ReviewController {
             this.openSource = this.app.reviewMode ? 'dock' : 'victory';
         }
         this.closed = false;
+        this.observeEvalBar();
 
         if (!this.session) {
             this.session = buildSession(this.app.engine, this.modeInfo());
@@ -4265,6 +4729,13 @@ class ReviewController {
 
     dispose() {
         this.cancelled = true;
+        // Cancel the pass itself (M18/F4). Resetting only the global flag
+        // would let a later `open()` revive the old pass in a new session.
+        if (this.activeRun) {
+            this.activeRun.cancelled = true;
+            this.activeRun = null;
+        }
+        this.running = false;
         this.reopenVictory = false;
         this.closed = true;
         this.session = null;
@@ -4274,6 +4745,7 @@ class ReviewController {
         this.modeSwitchFrom = null;
         this.hideProgress();
         this.hideArrows();
+        this.disposeEvalBar();
         this.syncRetroToggles(false);
         this.app.reviewMode = false;
         if (this.refs.appContainer) this.refs.appContainer.classList.remove('review-mode');
@@ -4415,7 +4887,12 @@ class ReviewController {
     returnToVictory() {
         this.reopenVictory = false;
         const modal = this.app && this.app.dom ? this.app.dom.victoryModal : null;
-        if (modal) modal.classList.add('open');
+        if (!modal) return;
+        if (typeof this.app.openModal === 'function') {
+            this.app.openModal(modal);
+        } else {
+            modal.classList.add('open');
+        }
     }
 
     /**
@@ -4441,37 +4918,40 @@ class ReviewController {
 
     async analyzeQueue(queue) {
         if (this.running || !this.session) return;
+        const run = { session: this.session, cancelled: false };
+        this.activeRun = run;
         this.running = true;
+        const session = run.session;
         const total = queue.length;
         let durations = this.recentDurations.slice();
-        this.updateProgress(this.countDone(queue), total, estimateEta(durations, this.countDone(queue), total));
+        this.updateProgress(this.countDone(queue, session), total, estimateEta(durations, this.countDone(queue, session), total));
 
         for (const index of queue) {
-            if (this.cancelled || !this.session) break;
-            if (this.session.analysis.has(index)) continue;
+            if (this.cancelled || run.cancelled || this.session !== session) break;
+            if (session.analysis.has(index)) continue;
             const started = Date.now();
             let record = null;
             try {
-                record = await this.analyzePly(index);
+                record = await this.analyzePly(index, run);
             } catch (error) {
                 record = { error: true, message: String((error && error.message) || error) };
             }
-            if (this.cancelled || !this.session) break;
-            if (record) this.session.analysis.set(index, record);
+            if (this.cancelled || run.cancelled || this.session !== session) break;
+            if (record) session.analysis.set(index, record);
             durations.push(Math.max(1, Date.now() - started));
             this.recentDurations = durations.slice(-5);
-            const done = this.countDone(queue);
+            const done = this.countDone(queue, session);
             this.updateProgress(done, total, estimateEta(durations, done, total));
             if (this.app.reviewMode) this.renderTimeline();
             await new Promise(resolve => setTimeout(resolve, 0));
         }
 
-        this.running = false;
+        const ownsRun = this.activeRun === run;
+        if (ownsRun) this.activeRun = null;
+        if (this.session !== session) return;
+        if (ownsRun) this.running = false;
         this.hideProgress();
-        if (!this.session) {
-            this.modeSwitchFrom = null;
-            return;
-        }
+        if (run.cancelled) return;
         if (this.cancelled) {
             this.cancelled = false;
             this.startPly = null;
@@ -4494,8 +4974,8 @@ class ReviewController {
         this.showReview(ply);
     }
 
-    async analyzePly(index) {
-        const session = this.session;
+    async analyzePly(index, run = null) {
+        const session = run ? run.session : this.session;
         if (!session) return null;
         const ply = session.plies[index];
         const snapshot = session.states[index];
@@ -4513,10 +4993,18 @@ class ReviewController {
             fairBank: !session.retrospective,
             seed: REVIEW_PROFILE.seed,
             collectScores: true,
-            shouldStop: () => this.cancelled
+            focusPromotion: ply.promotionChoice && ply.promotionChoice.type
+                ? {
+                    type: ply.promotionChoice.type,
+                    suit: ply.promotionChoice.suit || null,
+                    from: { ...ply.from },
+                    to: { ...ply.to }
+                }
+                : null,
+            shouldStop: () => this.cancelled || !!(run && run.cancelled)
         });
 
-        if (this.cancelled) return null;
+        if (this.cancelled || (run && run.cancelled)) return null;
         if (!result || !Array.isArray(result.scores) || result.scores.length === 0) {
             return { error: true, message: 'Поиск не завершил ни одной итерации' };
         }
@@ -4524,21 +5012,52 @@ class ReviewController {
         const promotion = ply.promotionChoice && ply.promotionChoice.type
             ? ply.promotionChoice.type
             : null;
-        // The search always promotes to a queen (getPromotionChoice), so any
-        // other promotion is scored by the fallback below.
-        const playedEntry = result.scores.find(entry =>
-            sameSquare(entry.move, ply) && (!promotion || promotion === 'Q'));
+        // A promotion is matched by squares *and* by its full choice (type and
+        // suit): the player picks both, and the root list now scores every
+        // type × active suit. `promotionForMove` only fills a legacy snapshot
+        // that lost its choice (the engine's default is Q).
+        const playedPromotion = promotion
+            ? { type: promotion, suit: ply.promotionChoice.suit || null }
+            : promotionForMove(state, ply, ply.color);
+        const promotionSuit = playedPromotion ? playedPromotion.suit : null;
+        const playedEntry = result.scores.find(entry => {
+            if (!sameSquare(entry.move, ply)) return false;
+            const entryPromotion = entry.promotionChoice && entry.promotionChoice.type
+                ? entry.promotionChoice
+                : null;
+            if (playedPromotion) {
+                return !!entryPromotion &&
+                    entryPromotion.type === playedPromotion.type &&
+                    (entryPromotion.suit || null) === promotionSuit;
+            }
+            return entryPromotion === null;
+        });
 
         let playedScore;
         let rank = null;
         let fallback = false;
-        if (playedEntry) {
+        if (playedPromotion) {
+            // R1/S1 (M13): the played promotion is scored by its own search on
+            // REVIEW_PROFILE with the exact type and suit. The base root list
+            // may only reach depth 2–3, so using its entry would compare
+            // different depths; the card's loss/badge must use this reference.
+            playedScore = await this.scorePlayedMove(
+                state, ply, REVIEW_PROFILE, playedPromotion, run);
+            if (this.cancelled || (run && run.cancelled)) return null;
+            if (playedScore === null || !Number.isFinite(playedScore)) {
+                return { error: true, message: 'Не удалось посчитать сыгранный ход' };
+            }
+            rank = playedEntry ? result.scores.indexOf(playedEntry) + 1 : null;
+        } else if (playedEntry) {
             playedScore = playedEntry.score;
             rank = result.scores.indexOf(playedEntry) + 1;
         } else {
             fallback = true;
-            playedScore = await this.scoreFallback(state, ply);
-            if (this.cancelled) return null;
+            playedScore = await this.scoreFallback(state, ply, run);
+            if (this.cancelled || (run && run.cancelled)) return null;
+            if (playedScore === null || !Number.isFinite(playedScore)) {
+                return { error: true, message: 'Не удалось посчитать сыгранный ход' };
+            }
         }
 
         const bestEntry = result.scores[0];
@@ -4549,13 +5068,18 @@ class ReviewController {
         // The card prints the best move with the same check/mate suffix the
         // engine writes into played notation (§17.12), so the alternative is
         // applied once here instead of on every render.
+        const bestPromotion = bestEntry.promotionChoice &&
+            bestEntry.promotionChoice.type
+            ? { ...bestEntry.promotionChoice }
+            : promotionForMove(state, bestEntry.move, ply.color);
         const bestOutcome = describeMoveOutcome(state, {
             ...bestEntry.move,
-            promotionChoice: promotionForMove(state, bestEntry.move, ply.color)
+            promotionChoice: bestPromotion
         });
 
         return {
             best: bestEntry.move,
+            bestPromotion,
             scores: result.scores,
             bestScore,
             playedScore,
@@ -4574,39 +5098,72 @@ class ReviewController {
     }
 
     /**
-     * Exact score of a move that the root search did not evaluate as played
-     * (a promotion to anything but a queen). The move is applied to a clone and
-     * a short search is run for the opponent; the sign is inverted.
+     * Score a played move by searching the position it leads to: apply it on
+     * a clone, then run the opponent's search on `profile` and invert the
+     * sign. `promotionChoice` defaults to the recorded choice; a promotion
+     * ply passes the full type+suit explicitly (M13/R1). A missing, aborted
+     * or non-finite reply returns `null` — never a fake 0 that would turn a
+     * timeout into a verdict (M13/R2). The deep profile retries once with a
+     * larger budget when the reply aborts (M13/D8).
      */
-    async scoreFallback(state, ply) {
+    async scorePlayedMove(state, ply, profile = REVIEW_PROFILE, promotionChoice = undefined, run = null) {
+        const session = run ? run.session : this.session;
+        const choice = promotionChoice === undefined
+            ? (ply.promotionChoice || null)
+            : promotionChoice;
         const after = state.cloneState();
         try {
             after.applyMoveCore(
                 ply.from.r, ply.from.c,
                 ply.to.r, ply.to.c,
-                ply.promotionChoice || null,
+                choice,
                 { trackRepetition: true }
             );
         } catch (error) {
-            return 0;
+            return null;
         }
         if (after.status === 'checkmate') {
             return after.winner === ply.color ? MATE : -MATE;
         }
         if (after.status === 'stalemate' || after.status === 'repetition') return 0;
         const opponentAi = new ChessDurakAI(after);
-        const reply = await opponentAi.findBestMove(after.turn, 'hard', {
+        const searchReply = (softMs, hardMs) => opponentAi.findBestMove(after.turn, 'hard', {
             state: after,
-            maxDepth: 3,
-            softMs: 500,
-            hardMs: 900,
-            fairBank: !this.session.retrospective,
+            maxDepth: profile.maxDepth,
+            softMs,
+            hardMs,
+            fairBank: !(session && session.retrospective),
             seed: REVIEW_PROFILE.seed,
             withStats: true,
-            shouldStop: () => this.cancelled
+            shouldStop: () => this.cancelled || !!(run && run.cancelled)
         });
-        if (!reply || !Number.isFinite(reply.score)) return 0;
+        let reply = await searchReply(profile.softMs, profile.hardMs);
+        // M13/D8: a dense reply position may abort at the 3000 ms hard
+        // deadline, leaving the whole ply as `error`. Retry once with more
+        // time, only for the deep review profile and never after the user
+        // cancelled. The cheap fallback keeps its single attempt.
+        if (profile === REVIEW_PROFILE && reply &&
+            reply.aborted === true && !this.cancelled &&
+            !(run && run.cancelled)) {
+            reply = await searchReply(
+                profile.softMs + PLAYED_RETRY_MS,
+                profile.hardMs + PLAYED_RETRY_MS
+            );
+        }
+        if (!reply || reply.aborted === true || !Number.isFinite(reply.score)) {
+            return null;
+        }
         return -reply.score;
+    }
+
+    /**
+     * Short reference for a move missing from the root list (malformed
+     * analysis). Kept separate from the full-profile played reference so the
+     * fast fallback stays cheap; both share the R2 null semantics.
+     */
+    async scoreFallback(state, ply, run = null) {
+        return this.scorePlayedMove(
+            state, ply, { maxDepth: 3, softMs: 500, hardMs: 900 }, undefined, run);
     }
 
     async retryCurrent() {
@@ -4614,21 +5171,27 @@ class ReviewController {
         const entry = this.entries[this.current];
         if (!entry || entry.type !== 'move') return;
         const index = entry.ply;
+        const run = { session: this.session, cancelled: false };
+        this.activeRun = run;
         this.running = true;
         this.cancelled = false;
         this.showProgress([index]);
         this.updateProgress(0, 1, REVIEW_PROFILE.softMs);
         let record = null;
         try {
-            record = await this.analyzePly(index);
+            record = await this.analyzePly(index, run);
         } catch (error) {
             record = { error: true, message: String((error && error.message) || error) };
         }
-        if (this.session && record && !this.cancelled) {
-            this.session.analysis.set(index, record);
+        // `dispose()` or a newer pass owns the controller now: leave their
+        // state alone. The old record must never reach the new session.
+        if (this.activeRun !== run || this.session !== run.session) return;
+        if (record && !this.cancelled && !run.cancelled) {
+            run.session.analysis.set(index, record);
             this.renderTimeline();
             this.renderCurrent();
         }
+        this.activeRun = null;
         this.running = false;
         this.hideProgress();
     }
@@ -4657,7 +5220,10 @@ class ReviewController {
             ? this.refs.timeline.querySelector('.review-row.current')
             : null;
         const fallback = this.app && this.app.dom ? this.app.dom.viewBoardBtn : null;
-        const target = row || (fallback && !fallback.hidden ? fallback : null);
+        const fallbackVisible = fallback && !fallback.hidden &&
+            (typeof this.app.isElementVisible !== 'function' ||
+                this.app.isElementVisible(fallback));
+        const target = row || (fallbackVisible ? fallback : null);
         if (target && typeof target.focus === 'function') {
             target.focus({ preventScroll: true });
         }
@@ -4684,6 +5250,222 @@ class ReviewController {
             ? !!(this.session && this.session.retrospective)
             : !!flag;
         if (this.refs.retroDock) this.refs.retroDock.checked = value;
+    }
+
+    /* ------------------------------------------------------------- eval bar */
+
+    getEvalRaf() {
+        const view = typeof window !== 'undefined' ? window : null;
+        if (typeof requestAnimationFrame === 'function') return requestAnimationFrame;
+        if (view && typeof view.requestAnimationFrame === 'function') {
+            return view.requestAnimationFrame.bind(view);
+        }
+        return null;
+    }
+
+    getEvalCancelRaf() {
+        const view = typeof window !== 'undefined' ? window : null;
+        if (typeof cancelAnimationFrame === 'function') return cancelAnimationFrame;
+        if (view && typeof view.cancelAnimationFrame === 'function') {
+            return view.cancelAnimationFrame.bind(view);
+        }
+        return null;
+    }
+
+    prefersReducedMotion() {
+        const view = typeof window !== 'undefined' ? window : null;
+        const query = typeof matchMedia === 'function'
+            ? matchMedia
+            : (view && typeof view.matchMedia === 'function'
+                ? view.matchMedia.bind(view)
+                : null);
+        if (!query) return false;
+        try {
+            return !!query('(prefers-reduced-motion: reduce)').matches;
+        } catch (error) {
+            return false;
+        }
+    }
+
+    setEvalClass(element, name, enabled) {
+        if (!element || !element.classList) return;
+        if (typeof element.classList.toggle === 'function') {
+            element.classList.toggle(name, enabled);
+        } else if (enabled) {
+            if (typeof element.classList.add === 'function') element.classList.add(name);
+        } else if (typeof element.classList.remove === 'function') {
+            element.classList.remove(name);
+        }
+    }
+
+    /**
+     * Contrast follows the *actual* fill and label rectangles, never a fixed
+     * percentage threshold. A hidden dock (zero track width) leaves the
+     * classes untouched until the bar has geometry again.
+     */
+    syncEvalTones() {
+        const refs = this.refs;
+        if (!refs.evalTrack || !refs.evalWhite ||
+            !refs.evalWhiteScore || !refs.evalBlackScore) return;
+        if (typeof refs.evalTrack.getBoundingClientRect !== 'function' ||
+            typeof refs.evalWhite.getBoundingClientRect !== 'function' ||
+            typeof refs.evalWhiteScore.getBoundingClientRect !== 'function' ||
+            typeof refs.evalBlackScore.getBoundingClientRect !== 'function') return;
+        const trackRect = refs.evalTrack.getBoundingClientRect();
+        if (!trackRect || !(trackRect.width > 0)) return;
+        const fillRect = refs.evalWhite.getBoundingClientRect();
+        const whiteRect = refs.evalWhiteScore.getBoundingClientRect();
+        const blackRect = refs.evalBlackScore.getBoundingClientRect();
+        if (!fillRect || !whiteRect || !blackRect) return;
+        const whiteOnDark = fillRect.right < whiteRect.left + whiteRect.width / 2;
+        const blackOnLight = fillRect.right > blackRect.left + blackRect.width / 2;
+        this.setEvalClass(refs.evalWhiteScore, 'is-on-dark', whiteOnDark);
+        this.setEvalClass(refs.evalBlackScore, 'is-on-light', blackOnLight);
+    }
+
+    cancelEvalToneFrame() {
+        if (this.evalRafId === null) return;
+        const cancel = this.getEvalCancelRaf();
+        if (cancel) {
+            try {
+                cancel(this.evalRafId);
+            } catch (error) {
+                // A stubbed/absent scheduler must never break rendering.
+            }
+        }
+        this.evalRafId = null;
+    }
+
+    /**
+     * Sync immediately, then follow the CSS width transition frame by frame
+     * until the fill reaches its target width (or a generous safety deadline).
+     */
+    scheduleEvalTones() {
+        this.syncEvalTones();
+        this.cancelEvalToneFrame();
+        const generation = ++this.evalToneGeneration;
+        const refs = this.refs;
+        if (!refs.evalTrack || !refs.evalWhite) return;
+        if (typeof refs.evalTrack.getBoundingClientRect !== 'function' ||
+            typeof refs.evalWhite.getBoundingClientRect !== 'function') return;
+        const trackRect = refs.evalTrack.getBoundingClientRect();
+        if (!trackRect || !(trackRect.width > 0)) return;
+        if (this.prefersReducedMotion()) return;
+        const raf = this.getEvalRaf();
+        if (!raf) return;
+        const started = Date.now();
+        const step = () => {
+            if (generation !== this.evalToneGeneration) return;
+            this.evalRafId = null;
+            this.syncEvalTones();
+            const track = refs.evalTrack.getBoundingClientRect();
+            const fill = refs.evalWhite.getBoundingClientRect();
+            const pct = parseFloat(refs.evalWhite.style && refs.evalWhite.style.width);
+            let finished = false;
+            if (track && fill && track.width > 0 && Number.isFinite(pct)) {
+                const clientWidth = Number.isFinite(refs.evalTrack.clientWidth)
+                    ? refs.evalTrack.clientWidth
+                    : track.width;
+                const targetWidth = clientWidth * pct / 100;
+                if (Math.abs(fill.width - targetWidth) <= 1) finished = true;
+            }
+            if (!finished && Date.now() - started >= 1500) finished = true;
+            if (finished) return;
+            this.evalRafId = raf(step);
+        };
+        this.evalRafId = raf(step);
+    }
+
+    observeEvalBar() {
+        const refs = this.refs;
+        if (!refs.evalTrack || this.evalObserved) return;
+        this.evalObserved = true;
+        const view = typeof window !== 'undefined' ? window : null;
+        const ResizeObserverCtor = typeof ResizeObserver === 'function'
+            ? ResizeObserver
+            : (view && typeof view.ResizeObserver === 'function' ? view.ResizeObserver : null);
+        if (ResizeObserverCtor) {
+            try {
+                this.evalObserver = new ResizeObserverCtor(() => this.syncEvalTones());
+                this.evalObserver.observe(refs.evalTrack);
+                if (refs.evalWhiteScore) this.evalObserver.observe(refs.evalWhiteScore);
+                if (refs.evalBlackScore) this.evalObserver.observe(refs.evalBlackScore);
+            } catch (error) {
+                if (this.evalObserver && typeof this.evalObserver.disconnect === 'function') {
+                    this.evalObserver.disconnect();
+                }
+                this.evalObserver = null;
+            }
+        }
+        if (!this.evalObserver && view && typeof view.addEventListener === 'function') {
+            this.evalResizeHandler = () => this.syncEvalTones();
+            view.addEventListener('resize', this.evalResizeHandler);
+        }
+        const fonts = this.doc && this.doc.fonts;
+        if (fonts && fonts.ready && typeof fonts.ready.then === 'function') {
+            const token = {};
+            this.evalFontToken = token;
+            fonts.ready.then(() => {
+                if (this.evalFontToken === token) this.syncEvalTones();
+            });
+        }
+    }
+
+    disposeEvalBar() {
+        this.cancelEvalToneFrame();
+        this.evalToneGeneration++;
+        if (this.evalObserver) {
+            if (typeof this.evalObserver.disconnect === 'function') {
+                this.evalObserver.disconnect();
+            }
+            this.evalObserver = null;
+        }
+        if (this.evalResizeHandler) {
+            const view = typeof window !== 'undefined' ? window : null;
+            if (view && typeof view.removeEventListener === 'function') {
+                view.removeEventListener('resize', this.evalResizeHandler);
+            }
+            this.evalResizeHandler = null;
+        }
+        this.evalObserved = false;
+        this.evalFontToken = null;
+    }
+
+    /**
+     * Update the 50/50 bar for the active record: start, move, event or final.
+     * Many unit tests construct a controller without the new DOM refs, so the
+     * method is a no-op until `#reviewEval` exists.
+     */
+    updateEvalBar(current) {
+        const refs = this.refs;
+        if (!this.session || !refs.eval) return;
+        if (!Array.isArray(this.entries)) return;
+        const entry = this.entries[this.current];
+        if (!entry) return;
+        const n = Array.isArray(this.session.plies) ? this.session.plies.length : 0;
+        let node = 0;
+        if (entry.type === 'move') {
+            node = entry.ply + 1;
+        } else if (entry.type === 'event') {
+            node = entry.event.afterIndex + 1;
+        } else if (entry.type === 'final') {
+            node = n;
+        }
+        const series = evalSeries(
+            this.session, this.session.analysis, MATE_THRESHOLD, EVAL_BAR_SCALE);
+        const clamped = Math.max(0, Math.min(series.white.length - 1, node));
+        const white = series.white[clamped];
+        const black = 100 - white;
+        if (refs.evalWhite && refs.evalWhite.style) {
+            refs.evalWhite.style.width = `${white}%`;
+        }
+        if (refs.evalWhiteScore) refs.evalWhiteScore.textContent = String(white);
+        if (refs.evalBlackScore) refs.evalBlackScore.textContent = String(black);
+        if (typeof refs.eval.setAttribute === 'function') {
+            refs.eval.setAttribute('aria-label',
+                `Оценка позиции: белые ${white}, чёрные ${black} из 100`);
+        }
+        this.scheduleEvalTones();
     }
 
     /* ----------------------------------------------------------- rendering */
@@ -4765,6 +5547,7 @@ class ReviewController {
         this.app.renderDeck(view);
         this.updateTimelineHighlight();
         this.updateCounter();
+        this.updateEvalBar(current);
         this.updateCard(current);
         this.updateArrows(current);
     }
@@ -4836,6 +5619,8 @@ class ReviewController {
 
         const rows = [];
         const startSide = this.sideInfo(this.startColor());
+        const series = evalSeries(
+            this.session, this.session.analysis, MATE_THRESHOLD, EVAL_BAR_SCALE);
         this.entries.forEach((entry, entryIndex) => {
             if (entry.type === 'start') {
                 rows.push(
@@ -4871,16 +5656,21 @@ class ReviewController {
             const side = this.sideInfo(ply.color);
             const badge = this.badgeFor(entry.ply);
             const label = this.badgeLabelFor(entry.ply);
+            const delta = series.deltas[entry.ply];
+            const deltaText = formatEvalDelta(delta);
+            const deltaAria = formatEvalDeltaAria(delta);
             const badgeHtml = badge
                 ? `<span class="review-badge badge-${badge.key}" title="${escapeHtml(label || badge.label)}">${badge.icon}</span>`
                 : '<span class="review-badge badge-none" aria-hidden="true"></span>';
             const aria = `Ход ${ply.index} (${side.word}): ${notationForAria(ply.notation)}` +
+                `, ${deltaAria}` +
                 (label ? `, ${label}` : '');
             rows.push(
                 `<button type="button" class="review-row" data-entry="${entryIndex}" aria-label="${escapeHtml(aria)}">` +
                 `<span class="review-row-num">${ply.index}.</span>` +
                 `<span class="review-side review-side-${side.key}" aria-hidden="true">${side.marker}</span>` +
                 `<span class="review-row-move">${escapeHtml(ply.notation)}</span>` +
+                `<span class="review-row-delta">(${escapeHtml(deltaText)})</span>` +
                 badgeHtml +
                 `</button>`
             );
@@ -4904,6 +5694,7 @@ class ReviewController {
         if (refs.resumeBtn) refs.resumeBtn.hidden = !pending || this.running;
         this.updateCounter();
         this.updateTimelineHighlight();
+        this.updateEvalBar();
     }
 
     updateTimelineHighlight() {
@@ -4938,20 +5729,28 @@ class ReviewController {
 
     updateCounter() {
         if (!this.refs.counter || !this.session) return;
+        const kept = this.session.plies.length;
+        const total = Number.isInteger(this.session.totalPlies)
+            ? this.session.totalPlies
+            : kept + (this.session.truncated || 0);
         const entry = this.entries[this.current];
         let plyNumber = 0;
         if (entry) {
             if (entry.type === 'start') {
-                plyNumber = 0;
+                // Absolute number of the position before the first kept ply:
+                // 0 for a full session, `truncated` for a cut one (M14/S1).
+                plyNumber = Number.isInteger(this.session.truncated)
+                    ? this.session.truncated
+                    : 0;
             } else if (entry.type === 'move') {
                 plyNumber = this.session.plies[entry.ply].index;
             } else if (entry.type === 'final') {
-                plyNumber = this.session.plies.length;
+                plyNumber = total;
             } else {
                 plyNumber = (this.session.plies[entry.event.afterIndex] || { index: 1 }).index;
             }
         }
-        this.refs.counter.textContent = `${plyNumber} / ${this.session.plies.length}`;
+        this.refs.counter.textContent = `${plyNumber} / ${total}`;
     }
 
     updateCard(current) {
@@ -4964,14 +5763,14 @@ class ReviewController {
             refs.currentCard.innerHTML =
                 `<p class="review-current-title">Начальная позиция</p>` +
                 `<p class="review-current-text">Позиция до первого полухода. Ход ${startSide.genitive}.</p>` +
-                `<p class="review-current-note">Стрелки и оценка хода не показываются.</p>`;
+                `<p class="review-current-note">Стрелки и разбор хода не показываются.</p>`;
             return;
         }
         if (current.final) {
             refs.currentCard.innerHTML =
                 `<p class="review-current-title">Конечная позиция</p>` +
                 `<p class="review-current-text">${escapeHtml(describeResult(this.session))}</p>` +
-                `<p class="review-current-note">Итоговая доска; оценка хода не показывается.</p>`;
+                `<p class="review-current-note">Итоговая доска; разбор хода не показывается.</p>`;
             return;
         }
         if (current.event) {
@@ -5008,7 +5807,10 @@ class ReviewController {
         // The best move is an alternative from the *before* position: on the
         // after-move board its source square may already be empty (§17.12).
         const sourceBoard = (current.before && current.before.board) || current.state.board;
-        const bestPromotion = promotionForMove(sourceBoard, analysis.best, current.move.color);
+        // Review mode now scores Q/N/R/B as separate root candidates (M13), so
+        // the stored promotion type is used instead of assuming a queen.
+        const bestPromotion = analysis.bestPromotion ||
+            promotionForMove(sourceBoard, analysis.best, current.move.color);
         const bestLabel = moveLabel(sourceBoard, analysis.best, bestPromotion);
         const bestSuffix = analysis.bestGivesMate ? '#' : (analysis.bestGivesCheck ? '+' : '');
 
@@ -5120,6 +5922,42 @@ class ReviewController {
 /**
  * Chess Durak - Main Application Controller
  */
+/**
+ * Terminal states are detected from fields, not `isGameOver()`: review passes
+ * a compact snapshot that has no engine methods (M19/S1).
+ */
+function isTerminalState(state) {
+    return !!state && (state.status === 'checkmate' ||
+        state.status === 'stalemate' || state.status === 'repetition');
+}
+
+/** Player-facing outcome for a terminal panel; `null` while the game runs. */
+function playerOutcome(state, color) {
+    if (!isTerminalState(state)) return null;
+    if (state.winner === 'draw') {
+        let text = 'Ничья';
+        if (state.drawReason === 'suits_agreement') text = 'Ничья по мастям';
+        else if (state.drawReason === 'agreement') text = 'Ничья: повторение';
+        else if (state.drawReason === 'stalemate') text = 'Ничья: пат';
+        else if (state.drawReason === 'repetition') text = 'Ничья: повторение';
+        return { text, color: 'var(--text-secondary)' };
+    }
+    if (!state.winner) {
+        return { text: 'Партия завершена', color: 'var(--text-secondary)' };
+    }
+    const won = state.winner === color;
+    if (state.status === 'checkmate') {
+        return {
+            text: won ? 'Мат! Победа' : 'Мат! Поражение',
+            color: won ? '#22c55e' : '#f43f5e'
+        };
+    }
+    return {
+        text: won ? 'Победа' : 'Поражение',
+        color: won ? '#22c55e' : '#f43f5e'
+    };
+}
+
 class ChessDurakApp {
     constructor() {
         this.engine = new GameEngine();
@@ -5155,12 +5993,12 @@ class ChessDurakApp {
         this.animatedPieceIds = new Set(); // Track pieces that already animated spawn
         this.aiTimer = null;           // Timeout id for AI turn
         this.gameToken = 0;            // Game session token to prevent race conditions
-        this.drawOfferDeclined = false; // The player refused the threefold draw offer in this game
         this.toastTimer = null;         // Timeout id for the transient in-board notification
         this.reviewMode = false;        // Post-game review: board is read-only
         this.review = null;             // ReviewController instance
 
         this.initDOMElements();
+        this.initModalLayer();
         this.bindEvents();
         this.review = new ReviewController(this);
         this.startNewGame();
@@ -5290,6 +6128,350 @@ class ChessDurakApp {
         };
     }
 
+    /* ------------------------------------------------------------- dialogs */
+
+    getAppModals() {
+        return [
+            this.dom.rulesModal,
+            this.dom.aiSettingsModal,
+            this.dom.customSettingsModal,
+            this.dom.tutorialModal,
+            this.dom.promotionModal,
+            this.dom.victoryModal,
+            this.dom.drawOfferModal,
+            this.dom.suitDrawModal
+        ].filter(Boolean);
+    }
+
+    setAttr(element, name, value) {
+        if (element && typeof element.setAttribute === 'function') {
+            element.setAttribute(name, value);
+        }
+    }
+
+    /** Prepares every app modal once: closed, hidden from AX, labelled. */
+    initModalLayer() {
+        this.modalStack = [];
+        this.modalOpeners = new Map();
+
+        this.getAppModals().forEach((modal, index) => {
+            this.setAttr(modal, 'role', 'dialog');
+            this.setAttr(modal, 'aria-modal', 'true');
+
+            const heading = typeof modal.querySelector === 'function'
+                ? modal.querySelector('h2, h3')
+                : null;
+            if (heading) {
+                if (!heading.id) heading.id = `app-modal-title-${index + 1}`;
+                this.setAttr(modal, 'aria-labelledby', heading.id);
+            }
+
+            this.setModalClosed(modal);
+        });
+
+        // Capture phase: hidden dialogs never receive a click, and the top
+        // dialog owns Tab/Escape before any other document handler.
+        document.addEventListener('keydown', (event) => this.onModalKeyDown(event), true);
+        document.addEventListener('click', (event) => this.onModalClickCapture(event), true);
+    }
+
+    setModalClosed(modal) {
+        if (!modal) return;
+        modal.classList.remove('open');
+        modal.classList.remove('modal-stacked');
+        modal.classList.remove('modal-behind');
+        this.setAttr(modal, 'aria-hidden', 'true');
+        modal.inert = true;
+    }
+
+    isModalOpen(modal) {
+        return Boolean(modal && modal.classList &&
+            typeof modal.classList.contains === 'function' &&
+            modal.classList.contains('open'));
+    }
+
+    modalContains(modal, element) {
+        return Boolean(modal && element &&
+            typeof modal.contains === 'function' &&
+            modal.contains(element));
+    }
+
+    openModal(modal, options = {}) {
+        if (!modal) return;
+
+        if (this.modalStack.includes(modal)) {
+            // Re-opening a lower dialog brings it back to the top of the stack.
+            if (this.modalStack[this.modalStack.length - 1] !== modal) {
+                this.modalStack.splice(this.modalStack.indexOf(modal), 1);
+                this.modalStack.push(modal);
+                this.updateModalStackClasses();
+            }
+            this.focusModal(modal);
+            return;
+        }
+
+        const active = document.activeElement;
+        const opener = options.opener || (
+            active && active !== document.body && active !== document.documentElement
+                ? active
+                : null
+        );
+        if (opener) this.modalOpeners.set(modal, opener);
+
+        modal.classList.add('open');
+        this.setAttr(modal, 'aria-hidden', 'false');
+        modal.inert = false;
+
+        this.modalStack.push(modal);
+        // Move focus into the new dialog before the dialog below is hidden
+        // from assistive technology, so no focused node sits in aria-hidden.
+        this.focusModal(modal);
+        this.updateModalStackClasses();
+    }
+
+    closeModal(modal, options = {}) {
+        if (!modal) return;
+
+        const index = this.modalStack.indexOf(modal);
+        const wasOpen = this.isModalOpen(modal) || index !== -1;
+        const wasTop = index === this.modalStack.length - 1;
+        const shouldReturn = wasOpen && options.returnFocus !== false;
+
+        if (index !== -1) this.modalStack.splice(index, 1);
+        // The dialog below becomes active before focus can return into it.
+        this.updateModalStackClasses();
+
+        if (shouldReturn && (wasTop || this.modalStack.length === 0)) {
+            this.restoreModalFocus(modal);
+        } else {
+            this.modalOpeners.delete(modal);
+            // Never leave focus inside a dialog that is about to be hidden.
+            if (wasTop && this.modalContains(modal, document.activeElement)) {
+                const fallback = this.dom.gameMenuBtn;
+                if (fallback && typeof fallback.focus === 'function' &&
+                    this.isElementVisible(fallback)) {
+                    fallback.focus({ preventScroll: true });
+                } else if (document.activeElement &&
+                    typeof document.activeElement.blur === 'function') {
+                    document.activeElement.blur();
+                }
+            }
+        }
+
+        modal.classList.remove('open');
+        modal.classList.remove('modal-stacked');
+        modal.classList.remove('modal-behind');
+        this.setAttr(modal, 'aria-hidden', 'true');
+        modal.inert = true;
+    }
+
+    /** Closes every app dialog without moving focus into a hidden layer. */
+    closeAllModals() {
+        while (this.modalStack.length > 0) {
+            const modal = this.modalStack[this.modalStack.length - 1];
+            this.closeModal(modal, { returnFocus: false });
+        }
+        this.getAppModals().forEach(modal => {
+            if (this.isModalOpen(modal)) {
+                this.closeModal(modal, { returnFocus: false });
+            }
+        });
+
+        const active = document.activeElement;
+        const activeModal = active && active.closest
+            ? active.closest('.modal-overlay')
+            : null;
+        if (activeModal && !activeModal.classList.contains('open')) {
+            const fallback = this.dom.gameMenuBtn;
+            if (fallback && typeof fallback.focus === 'function' && this.isElementVisible(fallback)) {
+                fallback.focus({ preventScroll: true });
+            }
+        }
+    }
+
+    updateModalStackClasses() {
+        this.getAppModals().forEach(modal => {
+            modal.classList.remove('modal-stacked');
+            modal.classList.remove('modal-behind');
+        });
+
+        const topIndex = this.modalStack.length - 1;
+        this.modalStack.forEach((modal, index) => {
+            const isTop = index === topIndex;
+            if (this.modalStack.length > 1) {
+                modal.classList.add(isTop ? 'modal-stacked' : 'modal-behind');
+            }
+            // Only the top dialog is interactive; a visible dialog below it
+            // stays on screen but must not take focus or clicks.
+            if (isTop) {
+                modal.inert = false;
+                this.setAttr(modal, 'aria-hidden', 'false');
+            } else {
+                modal.inert = true;
+                this.setAttr(modal, 'aria-hidden', 'true');
+            }
+        });
+    }
+
+    focusModal(modal) {
+        if (!modal) return;
+
+        const closeBtn = typeof modal.querySelector === 'function'
+            ? modal.querySelector('.modal-close')
+            : null;
+        let target = closeBtn;
+        if (!target && typeof modal.querySelector === 'function') {
+            target = modal.querySelector('h2, h3');
+        }
+
+        if (target) {
+            const hasTabIndex = typeof target.hasAttribute === 'function'
+                ? target.hasAttribute('tabindex')
+                : true;
+            if (!hasTabIndex && target.tagName !== 'BUTTON') {
+                this.setAttr(target, 'tabindex', '-1');
+            }
+            if (typeof target.focus === 'function') {
+                target.focus({ preventScroll: true });
+                return;
+            }
+        }
+
+        const first = this.getFocusable(modal)[0];
+        if (first) first.focus({ preventScroll: true });
+    }
+
+    getFocusable(modal) {
+        if (!modal || typeof modal.querySelectorAll !== 'function') return [];
+        const selector = 'button:not([disabled]):not([hidden]), [href], ' +
+            'input:not([disabled]):not([hidden]), ' +
+            'select:not([disabled]):not([hidden]), ' +
+            'textarea:not([disabled]):not([hidden]), ' +
+            '[tabindex]:not([tabindex="-1"])';
+        return Array.from(modal.querySelectorAll(selector)).filter(element =>
+            element && !element.hidden && this.isElementVisible(element)
+        );
+    }
+
+    isElementVisible(element) {
+        if (!element) return false;
+        if (typeof element.isConnected === 'boolean' && !element.isConnected) return false;
+
+        const modal = element.closest ? element.closest('.modal-overlay') : null;
+        if (modal && !modal.classList.contains('open')) return false;
+        if (element.closest && element.closest('[inert]')) return false;
+
+        if (typeof window !== 'undefined' && window.getComputedStyle) {
+            const style = window.getComputedStyle(element);
+            if (style.display === 'none' || style.visibility === 'hidden') {
+                return false;
+            }
+        }
+
+        if (typeof element.checkVisibility === 'function') {
+            try {
+                // Opacity is intentionally not checked: a dialog is focusable
+                // while its 0.25s fade-in is still running.
+                if (!element.checkVisibility()) {
+                    return false;
+                }
+            } catch (err) {
+                // Older engines may not implement checkVisibility.
+            }
+        }
+        if (typeof element.getClientRects === 'function' &&
+            element.getClientRects().length === 0) {
+            return false;
+        }
+        return true;
+    }
+
+    restoreModalFocus(modal) {
+        const opener = this.modalOpeners.get(modal);
+        this.modalOpeners.delete(modal);
+
+        const openerUsable = opener && !this.modalContains(modal, opener) &&
+            this.isElementVisible(opener);
+        let target = openerUsable ? opener : this.dom.gameMenuBtn;
+        if (!this.isElementVisible(target)) target = this.dom.gameMenuBtn;
+        if (target && typeof target.focus === 'function') {
+            target.focus({ preventScroll: true });
+        }
+    }
+
+    onModalKeyDown(event) {
+        if (this.modalStack.length === 0) return;
+        const top = this.modalStack[this.modalStack.length - 1];
+
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            // These two require an explicit choice and cannot be dismissed.
+            if (top === this.dom.suitDrawModal || top === this.dom.promotionModal) return;
+            this.closeTopModal();
+            return;
+        }
+
+        if (event.key !== 'Tab') return;
+
+        const focusables = this.getFocusable(top);
+        if (focusables.length === 0) {
+            event.preventDefault();
+            return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        const inside = this.modalContains(top, active);
+        // Focus may start on the dialog heading (tabindex="-1"), which is not
+        // part of the focusable list. Treat it as being before the first item.
+        const activeIndex = focusables.indexOf(active);
+
+        if (event.shiftKey) {
+            if (!inside || activeIndex <= 0) {
+                event.preventDefault();
+                last.focus({ preventScroll: true });
+            }
+        } else if (!inside || activeIndex === -1 || activeIndex === focusables.length - 1) {
+            event.preventDefault();
+            first.focus({ preventScroll: true });
+        }
+    }
+
+    onModalClickCapture(event) {
+        const target = event.target;
+        const modal = target && target.closest
+            ? target.closest('.modal-overlay')
+            : null;
+        if (!modal || modal.classList.contains('open')) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    }
+
+    closeTopModal() {
+        const top = this.modalStack[this.modalStack.length - 1];
+        if (!top) return;
+
+        if (top === this.dom.aiSettingsModal) {
+            this.closeAiSettings();
+        } else if (top === this.dom.customSettingsModal) {
+            this.closeCustomSettings();
+        } else if (top === this.dom.drawOfferModal) {
+            this.closeDrawOfferModal();
+        } else {
+            this.closeModal(top);
+        }
+    }
+
+    closeDrawOfferModal() {
+        if (!this.isModalOpen(this.dom.drawOfferModal)) return;
+        this.closeModal(this.dom.drawOfferModal);
+        // Closing without a choice is a refusal, exactly like the backdrop.
+        // The engine remembers the refusal and unblocks makeMove().
+        this.engine.resolveRepetition(false);
+        this.checkTriggerAI();
+    }
+
     bindEvents() {
         // Floating game menu (Rules / Sound / Flip / New game)
         if (this.dom.gameMenuBtn && this.dom.gameMenuPanel) {
@@ -5298,10 +6480,13 @@ class ChessDurakApp {
                 this.toggleGameMenu();
             });
 
-            // Choosing any menu item performs its own action and closes the menu
+            // Choosing any menu item performs its own action and closes the menu.
+            // If the item opened a dialog, the dialog owns focus: do not pull
+            // it back to the menu trigger.
             this.dom.gameMenuPanel.addEventListener('click', (e) => {
                 if (e.target.closest('button')) {
-                    this.closeGameMenu(true);
+                    const dialogOpened = this.modalStack && this.modalStack.length > 0;
+                    this.closeGameMenu(!dialogOpened);
                 }
             });
 
@@ -5349,22 +6534,26 @@ class ChessDurakApp {
             this.dom.soundIcon.textContent = sounds.enabled ? '🔊' : '🔇';
         });
 
-        // Rules modal
-        this.dom.rulesBtn.addEventListener('click', () => this.dom.rulesModal.classList.add('open'));
-        this.dom.closeRulesBtn.addEventListener('click', () => this.dom.rulesModal.classList.remove('open'));
-        this.dom.gotItRulesBtn.addEventListener('click', () => this.dom.rulesModal.classList.remove('open'));
+        // Rules modal. The menu panel closes in the same click, so return
+        // focus to the always-visible menu trigger, not to the hidden item.
+        this.dom.rulesBtn.addEventListener('click', () =>
+            this.openModal(this.dom.rulesModal, { opener: this.dom.gameMenuBtn }));
+        this.dom.closeRulesBtn.addEventListener('click', () => this.closeModal(this.dom.rulesModal));
+        this.dom.gotItRulesBtn.addEventListener('click', () => this.closeModal(this.dom.rulesModal));
 
         // Victory modal controls
         this.dom.playAgainBtn.addEventListener('click', () => {
-            this.dom.victoryModal.classList.remove('open');
+            // A hidden dialog must never start a game by a stray Enter.
+            if (!this.isModalOpen(this.dom.victoryModal)) return;
+            this.closeModal(this.dom.victoryModal, { returnFocus: false });
             this.restartGame();
         });
         if (this.dom.closeVictoryBtn) {
-            this.dom.closeVictoryBtn.addEventListener('click', () => this.dom.victoryModal.classList.remove('open'));
+            this.dom.closeVictoryBtn.addEventListener('click', () => this.closeModal(this.dom.victoryModal));
         }
         if (this.dom.viewBoardBtn) {
             this.dom.viewBoardBtn.addEventListener('click', () => {
-                this.dom.victoryModal.classList.remove('open');
+                this.closeModal(this.dom.victoryModal, { returnFocus: false });
                 if (this.review) this.review.open();
             });
         }
@@ -5377,22 +6566,32 @@ class ChessDurakApp {
                     ? e.target.closest('[data-ply]')
                     : null;
                 if (!cell) return;
+                // Opening the review from history must not leave the victory
+                // dialog stacked behind the dock.
+                this.closeModal(this.dom.victoryModal, { returnFocus: false });
                 this.review.open(Number(cell.dataset.ply), 'history');
             });
         }
         this.dom.victoryModal.addEventListener('click', (e) => {
             if (e.target === this.dom.victoryModal) {
-                this.dom.victoryModal.classList.remove('open');
+                this.closeModal(this.dom.victoryModal);
             }
         });
 
         // Draw offer modal controls (Threefold Repetition)
         if (this.dom.acceptDrawBtn) {
             this.dom.acceptDrawBtn.addEventListener('click', () => {
-                this.dom.drawOfferModal.classList.remove('open');
-                this.engine.status = 'stalemate';
-                this.engine.winner = 'draw';
-                this.engine.drawReason = 'agreement';
+                // A hidden dialog must never end the game by a stray Enter.
+                if (!this.isModalOpen(this.dom.drawOfferModal)) return;
+                this.closeModal(this.dom.drawOfferModal, { returnFocus: false });
+                const resolved = this.engine.resolveRepetition(true);
+                if (!resolved.success) {
+                    // The dialog can also be opened without an engine-side
+                    // pending repetition; keep the legacy terminal-draw result.
+                    this.engine.status = 'stalemate';
+                    this.engine.winner = 'draw';
+                    this.engine.drawReason = 'agreement';
+                }
                 // Refresh immediately so the player panels reflect the draw
                 this.renderAll();
                 this.showVictoryModal('Ничья!', 'Партия завершена ничьей по соглашению игроков (троекратное повторение позиции).');
@@ -5400,10 +6599,12 @@ class ChessDurakApp {
         }
         if (this.dom.declineDrawBtn) {
             this.dom.declineDrawBtn.addEventListener('click', () => {
-                this.dom.drawOfferModal.classList.remove('open');
+                if (!this.isModalOpen(this.dom.drawOfferModal)) return;
+                this.closeModal(this.dom.drawOfferModal, { returnFocus: false });
                 // Refusing once silences the offer for the rest of the game,
-                // otherwise it would pop up again on every later move.
-                this.drawOfferDeclined = true;
+                // otherwise it would pop up again on every later move. The
+                // engine flag also unblocks makeMove().
+                this.engine.resolveRepetition(false);
                 // In tutorial mode the bot may still owe a reply
                 this.checkTriggerAI();
             });
@@ -5411,10 +6612,7 @@ class ChessDurakApp {
         if (this.dom.drawOfferModal) {
             this.dom.drawOfferModal.addEventListener('click', (e) => {
                 if (e.target === this.dom.drawOfferModal) {
-                    this.dom.drawOfferModal.classList.remove('open');
-                    // Closing the modal counts as a refusal as well
-                    this.drawOfferDeclined = true;
-                    this.checkTriggerAI();
+                    this.closeDrawOfferModal();
                 }
             });
         }
@@ -5523,10 +6721,10 @@ class ChessDurakApp {
         this.dom.openTutorialLessonsBtn.addEventListener('click', () => {
             this.tutorialStep = 1;
             this.updateTutorialStepView();
-            this.dom.tutorialModal.classList.add('open');
+            this.openModal(this.dom.tutorialModal);
         });
         this.dom.closeTutorialBtn.addEventListener('click', () => {
-            this.dom.tutorialModal.classList.remove('open');
+            this.closeModal(this.dom.tutorialModal);
         });
         this.dom.tutorialPrevBtn.addEventListener('click', () => {
             if (this.tutorialStep > 1) {
@@ -5539,7 +6737,7 @@ class ChessDurakApp {
                 this.tutorialStep++;
                 this.updateTutorialStepView();
             } else {
-                this.dom.tutorialModal.classList.remove('open');
+                this.closeModal(this.dom.tutorialModal);
             }
         });
 
@@ -5618,6 +6816,33 @@ class ChessDurakApp {
         });
     }
 
+    /**
+     * The AI selection of the current game (M20/C4). `aiSelectedSide`/
+     * `aiSelectedDiff` are only a draft; cancelling the dialog restores them
+     * from this committed state.
+     */
+    committedAiSelection() {
+        if (this.aiModalContext === 'custom') {
+            return {
+                side: this.isCustomAiGame()
+                    ? (this.aiSidePreference || this.customAiSide)
+                    : this.customAiSide,
+                diff: this.customAiDifficulty
+            };
+        }
+        return {
+            side: this.aiSidePreference || 'white',
+            diff: this.difficulty
+        };
+    }
+
+    restoreAiSelectionFromCommitted() {
+        const committed = this.committedAiSelection();
+        this.aiSelectedSide = committed.side;
+        this.aiSelectedDiff = committed.diff;
+        this.refreshAiSelectionButtons();
+    }
+
     getDifficultyLabel(diff = this.difficulty) {
         const names = {
             easy: 'Новичок',
@@ -5638,42 +6863,30 @@ class ChessDurakApp {
         this.aiModalContext = context;
         this.aiModalReturnToCustom = Boolean(options.returnToCustom);
 
-        if (context === 'custom') {
-            // Keep the custom settings window open behind the AI settings.
-            // Only this layered case needs the raised overlay; opening the
-            // AI settings from the HUD uses the normal modal style.
-            if (this.aiModalReturnToCustom) {
-                this.dom.aiSettingsModal.classList.add('modal-stacked');
-                this.dom.customSettingsModal.classList.add('modal-behind');
-            } else {
-                this.dom.aiSettingsModal.classList.remove('modal-stacked');
-                this.dom.customSettingsModal.classList.remove('modal-behind');
-            }
-
-            // Show the settings of the active custom AI game, if any.
-            if (this.isCustomAiGame()) {
-                this.aiSelectedSide = this.aiSidePreference || this.customAiSide;
-                this.aiSelectedDiff = this.customAiDifficulty;
-            }
-        } else {
-            this.dom.aiSettingsModal.classList.remove('modal-stacked');
-            this.dom.customSettingsModal.classList.remove('modal-behind');
-        }
+        // Reinitialize the draft from the committed selection on every open
+        // (M20/C4). A previously cancelled choice must not leak into the next
+        // dialog or the next game.
+        const committed = this.committedAiSelection();
+        this.aiSelectedSide = committed.side;
+        this.aiSelectedDiff = committed.diff;
 
         this.refreshAiSelectionButtons();
-        this.dom.aiSettingsModal.classList.add('open');
+        this.openModal(this.dom.aiSettingsModal);
     }
 
     closeAiSettings() {
-        this.dom.aiSettingsModal.classList.remove('open');
-        this.dom.aiSettingsModal.classList.remove('modal-stacked');
-        this.dom.customSettingsModal.classList.remove('modal-behind');
-
         const returnToCustom = this.aiModalContext === 'custom' &&
             this.aiModalReturnToCustom;
 
+        // Cancelling rolls the draft back to the committed selection (M20/C4).
+        // Restore before resetting the context: the committed state depends on
+        // whether the dialog was opened for the standard or custom game.
+        this.restoreAiSelectionFromCommitted();
+
         this.aiModalContext = 'standard';
         this.aiModalReturnToCustom = false;
+
+        this.closeModal(this.dom.aiSettingsModal);
 
         if (returnToCustom) {
             // Cancelling the AI settings discards the AI choice but keeps the
@@ -5681,7 +6894,9 @@ class ChessDurakApp {
             // open the whole time; make sure it is still visible.
             this.customOpponentDraft = 'human';
             this.refreshCustomOpponentButtons();
-            this.dom.customSettingsModal.classList.add('open');
+            if (!this.isModalOpen(this.dom.customSettingsModal)) {
+                this.openModal(this.dom.customSettingsModal);
+            }
         }
     }
 
@@ -5698,9 +6913,7 @@ class ChessDurakApp {
     }
 
     startStandardAiGame() {
-        this.dom.aiSettingsModal.classList.remove('open');
-        this.dom.aiSettingsModal.classList.remove('modal-stacked');
-        this.dom.customSettingsModal.classList.remove('modal-behind');
+        this.closeModal(this.dom.aiSettingsModal, { returnFocus: false });
         this.aiModalContext = 'standard';
         this.aiModalReturnToCustom = false;
         this.setActiveModeBtn(this.dom.modeAiBtn);
@@ -5745,10 +6958,8 @@ class ChessDurakApp {
             return;
         }
 
-        this.dom.aiSettingsModal.classList.remove('open');
-        this.dom.aiSettingsModal.classList.remove('modal-stacked');
-        this.dom.customSettingsModal.classList.remove('open');
-        this.dom.customSettingsModal.classList.remove('modal-behind');
+        this.closeModal(this.dom.aiSettingsModal, { returnFocus: false });
+        this.closeModal(this.dom.customSettingsModal, { returnFocus: false });
         this.aiModalContext = 'standard';
         this.aiModalReturnToCustom = false;
     }
@@ -5773,14 +6984,14 @@ class ChessDurakApp {
     }
 
     returnToCustomSettings(message) {
-        this.dom.aiSettingsModal.classList.remove('open');
-        this.dom.aiSettingsModal.classList.remove('modal-stacked');
-        this.dom.customSettingsModal.classList.remove('modal-behind');
+        this.closeModal(this.dom.aiSettingsModal);
         this.aiModalContext = 'standard';
         this.aiModalReturnToCustom = false;
         this.dom.customSettingsError.textContent = message;
         this.refreshCustomOpponentButtons(); // keep «Против ИИ» selected
-        this.dom.customSettingsModal.classList.add('open');
+        if (!this.isModalOpen(this.dom.customSettingsModal)) {
+            this.openModal(this.dom.customSettingsModal);
+        }
     }
 
     /**
@@ -5788,7 +6999,6 @@ class ChessDurakApp {
      * applied configuration, or the full standard deck on first launch.
      */
     openCustomSettings() {
-        this.dom.customSettingsModal.classList.remove('modal-behind');
         this.customOpponentDraft = this.customOpponent;
         this.refreshCustomOpponentButtons();
 
@@ -5809,7 +7019,7 @@ class ChessDurakApp {
         this.dom.customBankSlider.value = String(Math.min(Math.max(normalized.bankSize, 0), maxBank));
         this.dom.customSettingsError.textContent = '';
         this.refreshCustomSettings();
-        this.dom.customSettingsModal.classList.add('open');
+        this.openModal(this.dom.customSettingsModal);
     }
 
     /**
@@ -5817,7 +7027,7 @@ class ChessDurakApp {
      * game starts successfully.
      */
     closeCustomSettings() {
-        this.dom.customSettingsModal.classList.remove('open');
+        this.closeModal(this.dom.customSettingsModal);
     }
 
     getCustomFormConfig() {
@@ -5909,9 +7119,7 @@ class ChessDurakApp {
      */
     acceptSuitDrawOffer() {
         if (!this.engine.pendingSuitOffer) return;
-        if (this.dom.suitDrawModal) {
-            this.dom.suitDrawModal.classList.remove('open');
-        }
+        this.closeModal(this.dom.suitDrawModal, { returnFocus: false });
         this.engine.status = 'stalemate';
         this.engine.winner = 'draw';
         this.engine.drawReason = 'suits_agreement';
@@ -5929,9 +7137,7 @@ class ChessDurakApp {
      */
     declineSuitDrawOffer() {
         if (!this.engine.pendingSuitOffer) return;
-        if (this.dom.suitDrawModal) {
-            this.dom.suitDrawModal.classList.remove('open');
-        }
+        this.closeModal(this.dom.suitDrawModal, { returnFocus: false });
         this.engine.resetSuits();
         this.engine.suitsResolved = true;
         this.engine.pendingSuitOffer = false;
@@ -5992,8 +7198,12 @@ class ChessDurakApp {
         const gameToken = this.gameToken;
 
         let bestMove = null;
+        let hintError = null;
         try {
             bestMove = await this.ai.findBestMove(this.engine.turn, 'hard');
+        } catch (err) {
+            hintError = err;
+            console.error('[AI] tutorial hint failed:', err);
         } finally {
             // Only release the flag if this game session is still the active one
             if (this.gameToken === gameToken) {
@@ -6003,6 +7213,13 @@ class ChessDurakApp {
 
         // A "New Game" (or mode switch) happened while the AI was calculating: discard the result
         if (this.gameToken !== gameToken) return;
+
+        if (hintError) {
+            this.hintSquares = null;
+            this.dom.tutorialTipText.textContent = 'Не удалось получить подсказку. Попробуйте ещё раз.';
+            this.renderBoard();
+            return;
+        }
 
         if (!bestMove) {
             this.dom.tutorialTipText.textContent = 'Нет доступных ходов.';
@@ -6038,11 +7255,11 @@ class ChessDurakApp {
         if (this.review) this.review.dispose();
         this.hintSquares = null;
 
-        // Undo always dismisses an open empty-bank offer; the restored snapshot
+        // Undo always dismisses open game-over offers; the restored snapshot
         // also brings back the pending/suits flags from before the move.
-        if (this.dom.suitDrawModal) {
-            this.dom.suitDrawModal.classList.remove('open');
-        }
+        this.closeModal(this.dom.suitDrawModal, { returnFocus: false });
+        this.closeModal(this.dom.victoryModal, { returnFocus: false });
+        this.closeModal(this.dom.drawOfferModal, { returnFocus: false });
 
         const success = this.engine.undoMove();
         if (!success) {
@@ -6105,7 +7322,7 @@ class ChessDurakApp {
                 tr.innerHTML = `
                     <td><button type="button" class="history-ply" data-ply="${i + 1}" aria-label="Разобрать позицию после хода ${i + 1}">${moveNum}.</button></td>
                     <td><button type="button" class="history-ply" data-ply="${i + 1}" aria-label="Разобрать: ${move.notation}"><strong>${move.notation}</strong></button></td>
-                    <td><button type="button" class="history-ply" data-ply="${i + 2}" id="move-${moveNum}-black" aria-label="Ход чёрных ещё не сделан">-</button></td>
+                    <td><button type="button" class="history-ply" id="move-${moveNum}-black" disabled aria-label="Ход чёрных ещё не сделан">-</button></td>
                 `;
                 // Rebuild in reverse chronological order as well.
                 this.dom.historyTableBody.prepend(tr);
@@ -6113,7 +7330,9 @@ class ChessDurakApp {
                 const blackBtn = document.getElementById(`move-${moveNum}-black`);
                 if (blackBtn) {
                     blackBtn.innerHTML = `<strong>${move.notation}</strong>`;
+                    blackBtn.disabled = false;
                     if (typeof blackBtn.setAttribute === 'function') {
+                        blackBtn.setAttribute('data-ply', String(i + 1));
                         blackBtn.setAttribute('aria-label', `Разобрать: ${move.notation}`);
                     }
                 }
@@ -6135,7 +7354,6 @@ class ChessDurakApp {
      * used, except that an active custom game reuses its saved settings.
      */
     startNewGame(config = undefined, customOptions = null) {
-        if (this.review) this.review.dispose();
         const explicitCustom = config !== undefined && config !== null;
         const effectiveConfig = explicitCustom
             ? config
@@ -6148,8 +7366,13 @@ class ChessDurakApp {
                 appliedConfig = normalizeGameConfig(effectiveConfig);
             }
         } catch (err) {
+            // A failed start leaves the previous game untouched, so the review
+            // session must stay alive too (M21/A1).
             return { ok: false, error: err };
         }
+
+        // Only a successful engine start may end the review session.
+        if (this.review) this.review.dispose();
 
         if (appliedConfig) {
             const opponent = (customOptions && customOptions.opponent)
@@ -6201,7 +7424,6 @@ class ChessDurakApp {
         }
         this.gameToken++;
         this.isAiThinking = false;
-        this.drawOfferDeclined = false;
 
         this.selectedSquare = null;
         this.legalMoves = [];
@@ -6212,17 +7434,18 @@ class ChessDurakApp {
         if (historyContainer) {
             historyContainer.scrollTop = 0;
         }
-        this.dom.victoryModal.classList.remove('open');
-        if (this.dom.drawOfferModal) {
-            this.dom.drawOfferModal.classList.remove('open');
-        }
-        if (this.dom.suitDrawModal) {
-            this.dom.suitDrawModal.classList.remove('open');
-        }
+        // A new deal cannot leave a dialog from the previous game on screen.
+        [
+            this.dom.rulesModal,
+            this.dom.aiSettingsModal,
+            this.dom.customSettingsModal,
+            this.dom.tutorialModal,
+            this.dom.promotionModal,
+            this.dom.victoryModal,
+            this.dom.drawOfferModal,
+            this.dom.suitDrawModal
+        ].forEach(modal => this.closeModal(modal, { returnFocus: false }));
         this.hideToast();
-        if (this.dom.promotionModal) {
-            this.dom.promotionModal.classList.remove('open');
-        }
 
         this.renderAll();
         sounds.spawn();
@@ -6506,7 +7729,7 @@ class ChessDurakApp {
                 `;
 
                 btn.addEventListener('click', () => {
-                    this.dom.promotionModal.classList.remove('open');
+                    this.closeModal(this.dom.promotionModal, { returnFocus: false });
                     sounds.spawn();
                     onSelect({ type, suit: null });
                 });
@@ -6525,7 +7748,7 @@ class ChessDurakApp {
                 `;
 
                 btn.addEventListener('click', () => {
-                    this.dom.promotionModal.classList.remove('open');
+                    this.closeModal(this.dom.promotionModal, { returnFocus: false });
                     sounds.spawn();
                     onSelect({ type, suit });
                 });
@@ -6534,7 +7757,7 @@ class ChessDurakApp {
             });
         });
 
-        this.dom.promotionModal.classList.add('open');
+        this.openModal(this.dom.promotionModal);
     }
 
     executeMove(fromR, fromC, toR, toC, promotionChoice = null) {
@@ -6597,34 +7820,35 @@ class ChessDurakApp {
 
         // Empty-bank suit draw offer: the game is paused until the player chooses.
         if (result.suitDrawOffer) {
-            if (this.dom.suitDrawModal) {
-                this.dom.suitDrawModal.classList.add('open');
-            }
+            this.openModal(this.dom.suitDrawModal);
             return;
         }
 
-        // Threefold Repetition Check
+        // Threefold Repetition Check. The engine only records an unresolved
+        // repetition and blocks further moves; the controller decides below.
         if (result.threefold) {
-            const aiOpponentMode = this.gameMode === 'ai-white' ||
-                                   this.gameMode === 'ai-black' ||
-                                   this.isCustomAiGame();
+            if (this.engine.pendingRepetition) {
+                const aiOpponentMode = this.gameMode === 'ai-white' ||
+                                       this.gameMode === 'ai-black' ||
+                                       this.isCustomAiGame();
 
-            if (aiOpponentMode) {
-                const aiSide = this.getAiSide();
-                // Dedicated status: it is a loss, but NOT a check/mate (no "МАТ!" text, no check highlight)
-                this.engine.status = 'repetition';
-                this.engine.winner = aiSide;
-                this.renderAll();
-                sounds.check();
-                this.showVictoryModal('Поражение игроку!', 'Зафиксировано троекратное повторение позиции. При игре против ИИ засчитано поражение игроку.');
-                return;
-            } else {
-                // The offer was already refused once in this game: keep playing silently
-                if (this.dom.drawOfferModal && !this.drawOfferDeclined) {
-                    this.dom.drawOfferModal.classList.add('open');
+                if (aiOpponentMode) {
+                    const aiSide = this.getAiSide();
+                    // Dedicated status: it is a loss, but NOT a check/mate
+                    // (no "МАТ!" text, no check highlight). AI mode still
+                    // scores the repetition as the AI's win (see M3).
+                    this.engine.resolveRepetition(true);
+                    this.engine.winner = aiSide;
+                    this.renderAll();
+                    sounds.check();
+                    this.showVictoryModal('Поражение игроку!', 'Зафиксировано троекратное повторение позиции. При игре против ИИ засчитано поражение игроку.');
+                    return;
                 }
+
+                this.openModal(this.dom.drawOfferModal);
                 return;
             }
+            // The offer was already declined in this game: keep playing silently.
         }
 
         // Trigger AI if necessary
@@ -6638,7 +7862,8 @@ class ChessDurakApp {
         }
 
         const isAiTurn = this.isAiTurn();
-        if (!isAiTurn || this.engine.isGameOver() || this.engine.pendingSuitOffer) {
+        if (!isAiTurn || this.engine.isGameOver() ||
+            this.engine.pendingSuitOffer || this.engine.pendingRepetition) {
             this.isAiThinking = false;
             return;
         }
@@ -6650,22 +7875,37 @@ class ChessDurakApp {
         this.aiTimer = setTimeout(async () => {
             this.aiTimer = null;
 
-            // Validate state before making move: token matches, still AI turn, game not over
+            // Validate state before making move: token matches, still AI turn,
+            // game not over and no paused offer/repetition is pending.
             if (this.gameToken !== currentToken) return;
-            if (!this.isAiTurn() || this.engine.isGameOver() || this.engine.pendingSuitOffer) {
+            if (!this.isAiTurn() || this.engine.isGameOver() ||
+                this.engine.pendingSuitOffer || this.engine.pendingRepetition) {
                 this.isAiThinking = false;
                 this.renderAll();
                 return;
             }
 
+            const aiColor = this.engine.turn;
+            const movesBefore = this.engine.moveHistory.length;
+            let bestMove = null;
+
             try {
-                const bestMove = await this.ai.findBestMove(this.engine.turn, this.difficulty);
+                bestMove = await this.ai.findBestMove(this.engine.turn, this.difficulty);
                 // Check again after async calculation
                 if (this.gameToken !== currentToken) return;
-                if (!this.isAiTurn() || this.engine.isGameOver() || this.engine.pendingSuitOffer) return;
+                if (!this.isAiTurn() || this.engine.isGameOver() ||
+                    this.engine.pendingSuitOffer || this.engine.pendingRepetition) return;
 
                 if (bestMove) {
                     this.executeMove(bestMove.from.r, bestMove.from.c, bestMove.to.r, bestMove.to.c, bestMove.promotionChoice);
+                }
+            } catch (err) {
+                // A rejected search or a malformed move must not leave the turn
+                // with an AI that has no timer. The fallback below always plays
+                // an immediately available legal move.
+                if (this.gameToken === currentToken) {
+                    console.error('[AI] findBestMove/executeMove failed:', err);
+                    this.showToast('Компьютер не смог просчитать ход — играет безопасный ход.');
                 }
             } finally {
                 if (this.gameToken === currentToken) {
@@ -6675,7 +7915,63 @@ class ChessDurakApp {
                     this.renderAll();
                 }
             }
+
+            if (this.gameToken !== currentToken) return;
+
+            // A silent failure (null, illegal/no-op move, broken move object)
+            // does not change the position. Treat any of these as "no progress".
+            const progressed = this.engine.moveHistory.length > movesBefore ||
+                               this.engine.isGameOver() ||
+                               this.engine.pendingSuitOffer ||
+                               this.engine.pendingRepetition;
+
+            if (!progressed) {
+                let fallback = null;
+                try {
+                    fallback = GameRules.getAllLegalMoves(this.engine.board, aiColor)[0] || null;
+                } catch (err) {
+                    console.error('[AI] fallback generation failed:', err);
+                }
+
+                if (fallback) {
+                    try {
+                        this.executeMove(fallback.from.r, fallback.from.c,
+                                         fallback.to.r, fallback.to.c,
+                                         fallback.promotionChoice);
+                    } catch (err) {
+                        console.error('[AI] fallback executeMove failed:', err);
+                    }
+                }
+            }
+
+            if (this.gameToken !== currentToken) return;
+
+            // Last resort: if even the immediate legal fallback did not hand the
+            // turn back, switch to local play instead of soft-locking the game.
+            if (this.isAiTurn() && !this.engine.isGameOver() &&
+                !this.engine.pendingSuitOffer && !this.engine.pendingRepetition) {
+                this.switchToHotseatAfterAiFailure();
+            }
         }, 650);
+    }
+
+    /**
+     * Last-resort recovery for H2: an AI turn that cannot produce any move
+     * hands control back to the user instead of waiting for a timer that no
+     * longer exists.
+     */
+    switchToHotseatAfterAiFailure() {
+        this.gameMode = 'hotseat';
+        this.customOpponent = 'human';
+        this.customOpponentDraft = 'human';
+        this.isAiThinking = false;
+
+        this.setActiveModeBtn(this.dom.modeHotseatBtn);
+        this.dom.aiActiveStatus.style.display = 'none';
+        this.dom.tutorialCard.style.display = 'none';
+
+        this.showToast('Компьютер не смог продолжить — режим на одном устройстве.');
+        this.renderAll();
     }
 
     renderPlayerPanels(state = this.engine) {
@@ -6711,7 +8007,8 @@ class ChessDurakApp {
 
     renderPlayerPanel(color, cardEl, avatarEl, nameEl, statusEl, reserveCountEl, reserveSlotsEl, capturesListEl, state = this.engine) {
         const engine = state;
-        const isTurn = engine.turn === color;
+        const terminal = isTerminalState(engine);
+        const isTurn = engine.turn === color && !terminal;
         cardEl.classList.toggle('active-turn', isTurn);
 
         const isWhite = color === 'white';
@@ -6738,7 +8035,11 @@ class ChessDurakApp {
 
         const isAiSide = aiSide === color;
 
-        if (isTurn) {
+        const outcome = terminal ? playerOutcome(engine, color) : null;
+        if (outcome) {
+            statusEl.textContent = outcome.text;
+            statusEl.style.color = outcome.color;
+        } else if (isTurn) {
             const inCheck = engine.status === 'check';
             if (inCheck) {
                 statusEl.textContent = '⚠️ Король под шахом!';
@@ -6842,7 +8143,7 @@ class ChessDurakApp {
             tr.innerHTML = `
                 <td><button type="button" class="history-ply" data-ply="${plyIndex}" aria-label="Разобрать позицию после хода ${plyIndex}">${moveNum}.</button></td>
                 <td><button type="button" class="history-ply" data-ply="${plyIndex}" aria-label="Разобрать: ${lastMove.notation}"><strong>${lastMove.notation}</strong></button></td>
-                <td><button type="button" class="history-ply" data-ply="${plyIndex + 1}" id="move-${moveNum}-black" aria-label="Ход чёрных ещё не сделан">-</button></td>
+                <td><button type="button" class="history-ply" id="move-${moveNum}-black" disabled aria-label="Ход чёрных ещё не сделан">-</button></td>
             `;
             // Newest move goes first: the history is read top-to-bottom.
             this.dom.historyTableBody.prepend(tr);
@@ -6850,7 +8151,9 @@ class ChessDurakApp {
             const blackBtn = document.getElementById(`move-${moveNum}-black`);
             if (blackBtn) {
                 blackBtn.innerHTML = `<strong>${lastMove.notation}</strong>`;
+                blackBtn.disabled = false;
                 if (typeof blackBtn.setAttribute === 'function') {
+                    blackBtn.setAttribute('data-ply', String(plyIndex));
                     blackBtn.setAttribute('aria-label', `Разобрать: ${lastMove.notation}`);
                 }
             }
@@ -6873,7 +8176,7 @@ class ChessDurakApp {
             this.dom.viewBoardBtn.disabled = !available;
             this.dom.viewBoardBtn.title = available ? '' : 'Нечего разбирать';
         }
-        this.dom.victoryModal.classList.add('open');
+        this.openModal(this.dom.victoryModal);
     }
 }
 

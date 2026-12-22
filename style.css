@@ -2697,6 +2697,63 @@ body {
     line-height: 1.35;
 }
 
+.review-eval {
+    flex: 0 0 auto;
+    min-width: 0;
+}
+
+.review-eval-track {
+    position: relative;
+    width: 100%;
+    height: 26px;
+    overflow: hidden;
+    border: 1px solid rgba(248, 250, 252, 0.28);
+    border-radius: 6px;
+    /* Dark share ("black"). */
+    background: #0b0f19;
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.25);
+}
+
+.review-eval-white {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 50%;
+    /* Light share ("white"). */
+    background: #f8fafc;
+    transition: width 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.review-eval-score {
+    position: absolute;
+    top: 50%;
+    z-index: 1;
+    transform: translateY(-50%);
+    font-size: 12px;
+    font-weight: 800;
+    line-height: 1;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+}
+
+.review-eval-score-white {
+    left: 8px;
+    color: #111827;
+}
+
+.review-eval-score-black {
+    right: 8px;
+    color: #f8fafc;
+}
+
+.review-eval-score-white.is-on-dark {
+    color: #f8fafc;
+}
+
+.review-eval-score-black.is-on-light {
+    color: #111827;
+}
+
 .review-toolbar {
     display: flex;
     align-items: center;
@@ -2790,6 +2847,14 @@ body {
     flex: 1 1 auto;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.review-row-delta {
+    flex: 0 0 auto;
+    color: var(--text-secondary);
+    font-size: 0.75rem;
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
 }
 
@@ -3179,13 +3244,18 @@ body {
         text-overflow: ellipsis;
     }
 
-    .review-mode .review-dock .review-toolbar {
+    .review-mode .review-dock .review-eval {
         order: 2;
         flex: 0 0 auto;
     }
 
-    .review-mode .review-dock .review-current {
+    .review-mode .review-dock .review-toolbar {
         order: 3;
+        flex: 0 0 auto;
+    }
+
+    .review-mode .review-dock .review-current {
+        order: 4;
         flex: 0 0 auto;
         padding-top: 6px;
         font-size: 0.75rem;
@@ -3193,16 +3263,16 @@ body {
     }
 
     .review-mode .review-dock .review-timeline {
-        order: 4;
+        order: 5;
     }
 
     .review-mode .review-dock .review-nav {
-        order: 5;
+        order: 6;
         flex: 0 0 auto;
     }
 
     .review-mode .review-dock #reviewResumeBtn {
-        order: 6;
+        order: 7;
         flex: 0 0 auto;
         position: sticky;
         bottom: 0;
@@ -3323,6 +3393,10 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
     .review-progress-bar {
+        transition: none;
+    }
+
+    .review-eval-white {
         transition: none;
     }
 }
