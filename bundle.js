@@ -212,7 +212,8 @@ function getDefaultGameConfig() {
     return {
         suits: [...selection.suits],
         pieces: [...selection.pieces],
-        bankSize: getMaxBankSize(selection)
+        bankSize: getMaxBankSize(selection),
+        hiddenBank: false
     };
 }
 
@@ -239,7 +240,8 @@ function normalizeGameConfig(config = null) {
     return {
         suits: [...selection.suits],
         pieces: [...selection.pieces],
-        bankSize
+        bankSize,
+        hiddenBank: config != null && config.hiddenBank === true
     };
 }
 
@@ -1492,6 +1494,94 @@ class SeededRng {
 }
 
 /**
+ * Pure helpers for bank-next-card prediction. They read only state fields
+ * (deck, board, reserves, delayedSpawns, suitsReset, gameConfig), so they work
+ * both for a live GameState and for a raw compact review snapshot without
+ * engine methods.
+ */
+function collectBankActiveSuits(state) {
+    const configSuits = state && state.gameConfig && state.gameConfig.suits;
+    if (Array.isArray(configSuits) && configSuits.length > 0) {
+        return [...configSuits];
+    }
+    return Object.keys(SUITS);
+}
+
+function collectBankPresentSuits(state, color) {
+    const suits = new Set();
+    const board = state && state.board;
+    const grid = board && Array.isArray(board.grid) ? board.grid : null;
+    for (let r = 0; r < 8; r++) {
+        for (let c = 0; c < 8; c++) {
+            let piece = null;
+            if (grid && grid[r]) {
+                piece = grid[r][c];
+            } else if (board && typeof board.getPiece === 'function') {
+                piece = board.getPiece(r, c);
+            }
+            if (piece && piece.color === color && piece.suit) {
+                suits.add(piece.suit);
+            }
+        }
+    }
+    const reserve = color === 'white'
+        ? (state && Array.isArray(state.whiteReserve) ? state.whiteReserve : [])
+        : (state && Array.isArray(state.blackReserve) ? state.blackReserve : []);
+    for (const piece of reserve) {
+        if (piece && piece.suit) suits.add(piece.suit);
+    }
+    const delayedSpawns = state && Array.isArray(state.delayedSpawns)
+        ? state.delayedSpawns
+        : [];
+    for (const delayed of delayedSpawns) {
+        if (delayed && delayed.player === color &&
+            delayed.piece && delayed.piece.suit) {
+            suits.add(delayed.piece.suit);
+        }
+    }
+    return suits;
+}
+
+/**
+ * Resolves which bank card `color` would draw next without mutating anything.
+ * Returns `{ index, card, topForced, missingSuits }` or null for an empty bank.
+ */
+function getBankDrawInfo(state, color) {
+    const deck = state && Array.isArray(state.deck) ? state.deck : [];
+    if (deck.length === 0) return null;
+
+    const present = collectBankPresentSuits(state, color);
+    const activeSuits = collectBankActiveSuits(state);
+    const missingSuits = activeSuits.filter(suit => !present.has(suit));
+
+    if (state.suitsReset === true || missingSuits.length === 0) {
+        const index = deck.length - 1;
+        return { index, card: deck[index], topForced: true, missingSuits };
+    }
+
+    for (let i = deck.length - 1; i >= 0; i--) {
+        const card = deck[i];
+        if (card && missingSuits.includes(card.suit)) {
+            return { index: i, card, topForced: false, missingSuits };
+        }
+    }
+    const index = deck.length - 1;
+    return { index, card: deck[index], topForced: true, missingSuits };
+}
+
+/** Index of the card `color` would draw next, or -1 for an empty bank. */
+function findBankCardIndexFor(state, color) {
+    const info = getBankDrawInfo(state, color);
+    return info ? info.index : -1;
+}
+
+/** Non-mutating peek at the next bank card for `color` (a copy or null). */
+function peekBankCard(state, color) {
+    const info = getBankDrawInfo(state, color);
+    return info ? { ...info.card } : null;
+}
+
+/**
  * Complete mutable game state plus the rules that do not need history.
  * GameEngine extends this with snapshots, notation and repetition tracking,
  * so the AI can clone and simulate the exact same state the engine uses.
@@ -1565,10 +1655,7 @@ class GameState {
      * Suits available in the current game's deck. Standard games use all four.
      */
     getActiveSuits() {
-        if (this.gameConfig && Array.isArray(this.gameConfig.suits) && this.gameConfig.suits.length > 0) {
-            return [...this.gameConfig.suits];
-        }
-        return Object.keys(SUITS);
+        return collectBankActiveSuits(this);
     }
 
     /**
@@ -1577,25 +1664,14 @@ class GameState {
      * delayed appearances. Suitless pieces do not add a suit.
      */
     getPresentSuits(color) {
-        const suits = new Set();
-        for (let r = 0; r < 8; r++) {
-            for (let c = 0; c < 8; c++) {
-                const piece = this.board.getPiece(r, c);
-                if (piece && piece.color === color && piece.suit) {
-                    suits.add(piece.suit);
-                }
-            }
-        }
-        const reserve = color === 'white' ? this.whiteReserve : this.blackReserve;
-        for (const piece of reserve) {
-            if (piece.suit) suits.add(piece.suit);
-        }
-        for (const delayed of this.delayedSpawns) {
-            if (delayed.player === color && delayed.piece.suit) {
-                suits.add(delayed.piece.suit);
-            }
-        }
-        return suits;
+        return collectBankPresentSuits(this, color);
+    }
+
+    /**
+     * Non-mutating peek at the card `color` would draw next (a copy or null).
+     */
+    peekBankCardFor(color) {
+        return peekBankCard(this, color);
     }
 
     /**
@@ -1605,21 +1681,9 @@ class GameState {
      * After a suit reset the rule does not apply (the bank is empty anyway).
      */
     drawBankCardFor(color) {
-        if (this.deck.length === 0) return null;
-        const takeTopCard = () => this.deck.pop();
-
-        if (this.suitsReset) return takeTopCard();
-
-        const present = this.getPresentSuits(color);
-        const missing = this.getActiveSuits().filter(suit => !present.has(suit));
-        if (missing.length === 0) return takeTopCard();
-
-        for (let i = this.deck.length - 1; i >= 0; i--) {
-            if (missing.includes(this.deck[i].suit)) {
-                return this.deck.splice(i, 1)[0];
-            }
-        }
-        return takeTopCard();
+        const info = getBankDrawInfo(this, color);
+        if (!info) return null;
+        return this.deck.splice(info.index, 1)[0];
     }
 
     /**
@@ -2449,6 +2513,10 @@ class ChessDurakAI {
      * - `rand`: RNG function used for medium noise (default Math.random);
      * - `seed`: seed for the fair-bank shuffle (default random);
      * - `fairBank`: set to false to restore the old "see the deck" behaviour;
+     * - `bankVisible`: true when the next bank cards are shown to both
+     *   players; pins only those cards at the root and fair-shuffles the rest.
+     *   Default false keeps the plain fairBank shuffle; ignored when
+     *   `fairBank` is false;
      * - `state`: analyze this GameState instead of `this.engine` (the object
      *   must provide `cloneState()`, i.e. be a GameState);
      * - `maxDepth`, `softMs`, `hardMs`: per-call search budget overrides;
@@ -2503,8 +2571,12 @@ class ChessDurakAI {
 
         // Fair bank: the composition is known, the order is not. Shuffling a
         // copy before the search removes the "peek at the top card" effect.
+        // When the bank preview is visible, only the two shown cards are pinned
+        // at the top; the rest of the deck stays an unknown fair shuffle.
         if (options.fairBank !== false) {
-            root.deck = this.shuffleDeck(root.deck, options.seed);
+            root.deck = options.bankVisible === true
+                ? this.buildVisibleBankDeck(root, options.seed)
+                : this.shuffleDeck(root.deck, options.seed);
         }
 
         const isHard = (difficulty === 'hard');
@@ -2790,6 +2862,88 @@ class ChessDurakAI {
 
         this._shouldStop = null;
         return finalMove;
+    }
+
+    /**
+     * Canonical order for the unpinned part of a visible-bank search deck.
+     * Sorting by card values (not by the hidden deck indices) makes the seeded
+     * shuffle independent of the real hidden order, and duplicates with the
+     * same displayed values are interchangeable.
+     */
+    canonicalBankRemainder(cards) {
+        const key = card => `${card.type || ''}|${card.suit || ''}|${card.squareColor || ''}`;
+        return cards
+            .map((card, index) => ({ card, index, key: key(card) }))
+            .sort((a, b) => {
+                if (a.key < b.key) return -1;
+                if (a.key > b.key) return 1;
+                return a.index - b.index;
+            })
+            .map(entry => entry.card);
+    }
+
+    /**
+     * Builds the root search deck for `bankVisible: true`. The cards shown to
+     * white and black are pinned in the only order consistent with the draw
+     * rules (or a seeded random order when the rules allow both); everything
+     * else is shuffled from a canonical order with the same seed.
+     */
+    buildVisibleBankDeck(state, seed) {
+        const deck = state && Array.isArray(state.deck) ? state.deck : [];
+        if (deck.length === 0) return [];
+        const infoW = getBankDrawInfo(state, 'white');
+        const infoB = getBankDrawInfo(state, 'black');
+        if (!infoW || !infoB) return [];
+
+        const pickRandomOrder = () => {
+            if (seed === undefined || seed === null) return Math.random() < 0.5;
+            return new SeededRng(seed).next() < 0.5;
+        };
+
+        if (infoW.index === infoB.index) {
+            const pinned = deck[infoW.index];
+            const remaining = deck.filter((card, index) => index !== infoW.index);
+            const shuffled = this.shuffleDeck(
+                this.canonicalBankRemainder(remaining), seed);
+            return [...shuffled, pinned];
+        }
+
+        const cardW = deck[infoW.index];
+        const cardB = deck[infoB.index];
+        let whiteAbove;
+        if (infoW.topForced && infoB.topForced) {
+            // Two distinct cards cannot both be the top card; malformed state
+            // fallback keeps the search deterministic without crashing.
+            whiteAbove = pickRandomOrder();
+        } else if (infoW.topForced) {
+            whiteAbove = true;
+        } else if (infoB.topForced) {
+            whiteAbove = false;
+        } else {
+            const wInBlackMissing = !!cardW && Array.isArray(infoB.missingSuits) &&
+                infoB.missingSuits.includes(cardW.suit);
+            const bInWhiteMissing = !!cardB && Array.isArray(infoW.missingSuits) &&
+                infoW.missingSuits.includes(cardB.suit);
+            if (wInBlackMissing && !bInWhiteMissing) {
+                // Black would draw white's card if it were above black's card.
+                whiteAbove = false;
+            } else if (bInWhiteMissing && !wInBlackMissing) {
+                // White would draw black's card if it were above white's card.
+                whiteAbove = true;
+            } else {
+                // Neither rule fixes the relative order (or an impossible
+                // both-way conflict): choose it with the seeded RNG.
+                whiteAbove = pickRandomOrder();
+            }
+        }
+
+        const top = whiteAbove ? cardW : cardB;
+        const under = whiteAbove ? cardB : cardW;
+        const remaining = deck.filter((card, index) =>
+            index !== infoW.index && index !== infoB.index);
+        const shuffled = this.shuffleDeck(
+            this.canonicalBankRemainder(remaining), seed);
+        return [...shuffled, under, top];
     }
 
     /**
@@ -4162,6 +4316,11 @@ function cloneConfig(config) {
     return copy;
 }
 
+/** Old snapshots/sessions without the field are treated as a visible bank. */
+function isBankHiddenSession(session) {
+    return session?.config?.hiddenBank === true;
+}
+
 function clonePieces(list) {
     return (list || []).map(piece => ({ ...piece }));
 }
@@ -4991,6 +5150,7 @@ class ReviewController {
             softMs: REVIEW_PROFILE.softMs,
             hardMs: REVIEW_PROFILE.hardMs,
             fairBank: !session.retrospective,
+            bankVisible: !isBankHiddenSession(session),
             seed: REVIEW_PROFILE.seed,
             collectScores: true,
             focusPromotion: ply.promotionChoice && ply.promotionChoice.type
@@ -5133,6 +5293,7 @@ class ReviewController {
             softMs,
             hardMs,
             fairBank: !(session && session.retrospective),
+            bankVisible: !isBankHiddenSession(session),
             seed: REVIEW_PROFILE.seed,
             withStats: true,
             shouldStop: () => this.cancelled || !!(run && run.cancelled)
@@ -5958,6 +6119,30 @@ function playerOutcome(state, color) {
     };
 }
 
+/** «Скрытый банк» lives in the normalized game config of the game/snapshot. */
+function isBankHidden(state) {
+    return state?.gameConfig?.hiddenBank === true;
+}
+
+/** Full accessible description of a bank card (neutral: no player color). */
+function bankCardLabel(card) {
+    const type = card && card.type;
+    const name = PIECE_NAMES[type] || 'Фигура';
+    const suitInfo = card && card.suit && SUITS[card.suit] ? SUITS[card.suit] : null;
+    const suit = suitInfo ? suitInfo.name : 'без масти';
+    const bishop = type === 'B' && card.squareColor
+        ? (card.squareColor === 'light' ? 'белопольный' : 'чернопольный')
+        : '';
+    return bishop ? `${name} (${bishop}, ${suit})` : `${name} (${suit})`;
+}
+
+function sameBankPreviewCard(a, b) {
+    return !!a && !!b &&
+        a.type === b.type &&
+        a.suit === b.suit &&
+        (a.squareColor || null) === (b.squareColor || null);
+}
+
 class ChessDurakApp {
     constructor() {
         this.engine = new GameEngine();
@@ -6013,6 +6198,7 @@ class ChessDurakApp {
             filesTop: document.getElementById('filesTop'),
             filesBottom: document.getElementById('filesBottom'),
             deckCounter: document.getElementById('deckCounter'),
+            deckNext: document.getElementById('deckNext'),
 
             // Top player
             topPlayerCard: document.getElementById('topPlayerCard'),
@@ -6066,6 +6252,7 @@ class ChessDurakApp {
             customSuitCheckboxes: document.querySelectorAll('.custom-suit-checkbox'),
             customPieceCheckboxes: document.querySelectorAll('.custom-piece-checkbox'),
             customBankSlider: document.getElementById('customBankSlider'),
+            customHiddenBankCheckbox: document.getElementById('customHiddenBankCheckbox'),
             customBankValue: document.getElementById('customBankValue'),
             customBankMaxLabel: document.getElementById('customBankMaxLabel'),
             customSummaryTotal: document.getElementById('customSummaryTotal'),
@@ -6716,6 +6903,9 @@ class ChessDurakApp {
             cb.addEventListener('change', () => this.refreshCustomSettings());
         });
         this.dom.customBankSlider.addEventListener('input', () => this.refreshCustomSettings());
+        if (this.dom.customHiddenBankCheckbox) {
+            this.dom.customHiddenBankCheckbox.addEventListener('change', () => this.refreshCustomSettings());
+        }
 
         // Tutorial Modal & Lessons
         this.dom.openTutorialLessonsBtn.addEventListener('click', () => {
@@ -7017,6 +7207,9 @@ class ChessDurakApp {
         const maxBank = getMaxBankSize(normalized);
         this.dom.customBankSlider.max = String(maxBank);
         this.dom.customBankSlider.value = String(Math.min(Math.max(normalized.bankSize, 0), maxBank));
+        if (this.dom.customHiddenBankCheckbox) {
+            this.dom.customHiddenBankCheckbox.checked = normalized.hiddenBank === true;
+        }
         this.dom.customSettingsError.textContent = '';
         this.refreshCustomSettings();
         this.openModal(this.dom.customSettingsModal);
@@ -7038,7 +7231,8 @@ class ChessDurakApp {
             pieces: Array.from(this.dom.customPieceCheckboxes)
                 .filter(cb => cb.checked)
                 .map(cb => cb.value),
-            bankSize: Number(this.dom.customBankSlider.value)
+            bankSize: Number(this.dom.customBankSlider.value),
+            hiddenBank: !!(this.dom.customHiddenBankCheckbox && this.dom.customHiddenBankCheckbox.checked)
         };
     }
 
@@ -7200,7 +7394,9 @@ class ChessDurakApp {
         let bestMove = null;
         let hintError = null;
         try {
-            bestMove = await this.ai.findBestMove(this.engine.turn, 'hard');
+            bestMove = await this.ai.findBestMove(this.engine.turn, 'hard', {
+                bankVisible: !isBankHidden(this.engine)
+            });
         } catch (err) {
             hintError = err;
             console.error('[AI] tutorial hint failed:', err);
@@ -7890,7 +8086,9 @@ class ChessDurakApp {
             let bestMove = null;
 
             try {
-                bestMove = await this.ai.findBestMove(this.engine.turn, this.difficulty);
+                bestMove = await this.ai.findBestMove(this.engine.turn, this.difficulty, {
+                    bankVisible: !isBankHidden(this.engine)
+                });
                 // Check again after async calculation
                 if (this.gameToken !== currentToken) return;
                 if (!this.isAiTurn() || this.engine.isGameOver() ||
@@ -8126,9 +8324,102 @@ class ChessDurakApp {
         }
     }
 
+    /**
+     * Neutral mini-card markup for the bank preview. It is built from the
+     * shared piece SVG and suit dictionaries and never creates a real piece
+     * (no id, no player color).
+     */
+    bankPreviewCardHtml(card, titleText) {
+        const suitInfo = card.suit && SUITS[card.suit] ? SUITS[card.suit] : null;
+        const badge = suitInfo
+            ? `<span class="suit-badge ${suitInfo.badgeClass}" aria-hidden="true">${suitInfo.symbol}</span>`
+            : '<span class="suit-badge suit-none" aria-hidden="true"></span>';
+        const svg = card.type && PIECE_SVGS.white[card.type]
+            ? PIECE_SVGS.white[card.type]
+            : '';
+        return `<div class="deck-next-card" title="${titleText}">` +
+            `<span class="deck-next-piece piece-svg" aria-hidden="true">${svg}</span>` +
+            `${badge}</div>`;
+    }
+
+    /**
+     * Renders the bank widget: the counter and the non-mutating next-card
+     * preview for white and black. Works for the live engine and for the raw
+     * compact snapshots passed by the review screen.
+     */
     renderDeck(state = this.engine) {
-        const engine = state;
-        this.dom.deckCounter.textContent = engine.deck.length;
+        const engine = state || {};
+        const deck = Array.isArray(engine.deck) ? engine.deck : [];
+        if (this.dom.deckCounter) this.dom.deckCounter.textContent = deck.length;
+
+        const preview = this.dom.deckNext;
+        if (!preview) return;
+
+        const paint = (html, label, title) => {
+            preview.innerHTML = html;
+            this.setAttr(preview, 'role', 'img');
+            this.setAttr(preview, 'aria-label', label);
+            preview.title = title;
+        };
+
+        if (deck.length === 0) {
+            paint(
+                '<span class="deck-next-state deck-next-empty" aria-hidden="true">пусто</span>',
+                'Банк пуст.',
+                'Банк пуст'
+            );
+            return;
+        }
+
+        if (isBankHidden(engine)) {
+            // No card data may survive in the DOM/attributes in this state.
+            paint(
+                '<span class="deck-next-state deck-next-hidden" aria-hidden="true">скрыт</span>',
+                'Скрытый банк: следующая карта не показывается.',
+                'Скрытый банк'
+            );
+            return;
+        }
+
+        const white = peekBankCard(engine, 'white');
+        const black = peekBankCard(engine, 'black');
+        if (!white || !black) {
+            paint(
+                '<span class="deck-next-state deck-next-empty" aria-hidden="true">пусто</span>',
+                'Банк пуст.',
+                'Банк пуст'
+            );
+            return;
+        }
+
+        if (sameBankPreviewCard(white, black)) {
+            const description = bankCardLabel(white);
+            const label = `Следующая карта банка: ${description}.`;
+            const title = `Следующая фигура: ${description}.`;
+            paint(
+                `<div class="deck-next-single">${this.bankPreviewCardHtml(white, title)}</div>`,
+                label,
+                title
+            );
+            return;
+        }
+
+        const whiteDescription = bankCardLabel(white);
+        const blackDescription = bankCardLabel(black);
+        const label = `Следующие карты банка. Для белых: ${whiteDescription}. Для чёрных: ${blackDescription}.`;
+        const title = `Следующая фигура: для белых — ${whiteDescription}; для чёрных — ${blackDescription}.`;
+        const html =
+            '<div class="deck-next-row">' +
+                '<div class="deck-next-item">' +
+                    '<span class="deck-next-owner" aria-hidden="true">Б</span>' +
+                    this.bankPreviewCardHtml(white, `Следующая фигура: ${whiteDescription} — для белых.`) +
+                '</div>' +
+                '<div class="deck-next-item">' +
+                    '<span class="deck-next-owner" aria-hidden="true">Ч</span>' +
+                    this.bankPreviewCardHtml(black, `Следующая фигура: ${blackDescription} — для чёрных.`) +
+                '</div>' +
+            '</div>';
+        paint(html, label, title);
     }
 
     addHistoryEntry(lastMove) {
