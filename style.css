@@ -3063,6 +3063,7 @@ body {
 }
 
 .badge-best { color: #fbbf24; }
+.badge-near-best { color: #86efac; }
 .badge-good { color: #4ade80; }
 .badge-inaccuracy { color: #facc15; }
 .badge-mistake { color: #fb923c; }

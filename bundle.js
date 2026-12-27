@@ -14,40 +14,61 @@ class SoundEffects {
         this.enabled = true;
     }
 
+    /**
+     * Creates/resumes the AudioContext. Call this only from an explicit user
+     * gesture: constructing an AudioContext during page load leaves it
+     * suspended and queues start-of-game notes that all fire on the first click.
+     */
     init() {
-        if (!this.ctx) {
+        if (!this.ctx || this.ctx.state === 'closed') {
             const AudioContext = window.AudioContext || window.webkitAudioContext;
-            if (AudioContext) {
+            if (!AudioContext) return;
+            try {
                 this.ctx = new AudioContext();
+            } catch (e) {
+                this.ctx = null;
+                return;
             }
         }
-        if (this.ctx && this.ctx.state === 'suspended') {
-            this.ctx.resume();
+        if (this.ctx && this.ctx.state === 'suspended' &&
+            typeof this.ctx.resume === 'function') {
+            try {
+                const resumed = this.ctx.resume();
+                if (resumed && typeof resumed.catch === 'function') {
+                    resumed.catch(() => {});
+                }
+            } catch (e) {
+                // A failed resume leaves the context suspended; later gestures retry.
+            }
         }
     }
 
-    playTone(freq, type, duration, gain = 0.15, decay = true) {
-        if (!this.enabled) return;
-        this.init();
-        if (!this.ctx) return;
+    /** True when there is a live context ready to accept scheduled notes. */
+    ready() {
+        return !!(this.enabled && this.ctx && this.ctx.state !== 'closed');
+    }
+
+    playTone(freq, type, duration, gain = 0.15, decay = true, delay = 0) {
+        if (!this.enabled || !this.ctx || this.ctx.state === 'closed') return;
 
         try {
+            const startAt = this.ctx.currentTime + Math.max(0, delay || 0);
             const osc = this.ctx.createOscillator();
             const gainNode = this.ctx.createGain();
 
             osc.type = type;
-            osc.frequency.setValueAtTime(freq, this.ctx.currentTime);
+            osc.frequency.setValueAtTime(freq, startAt);
 
-            gainNode.gain.setValueAtTime(gain, this.ctx.currentTime);
+            gainNode.gain.setValueAtTime(gain, startAt);
             if (decay) {
-                gainNode.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + duration);
+                gainNode.gain.exponentialRampToValueAtTime(0.001, startAt + duration);
             }
 
             osc.connect(gainNode);
             gainNode.connect(this.ctx.destination);
 
-            osc.start();
-            osc.stop(this.ctx.currentTime + duration);
+            osc.start(startAt);
+            osc.stop(startAt + duration);
         } catch (e) {
             console.warn('Audio error:', e);
         }
@@ -58,32 +79,37 @@ class SoundEffects {
     }
 
     capture() {
+        if (!this.ready()) return;
         this.playTone(180, 'triangle', 0.15, 0.25);
-        setTimeout(() => this.playTone(280, 'sine', 0.12, 0.15), 50);
+        this.playTone(280, 'sine', 0.12, 0.15, true, 0.05);
     }
 
     check() {
+        if (!this.ready()) return;
         this.playTone(520, 'square', 0.1, 0.15);
-        setTimeout(() => this.playTone(680, 'square', 0.15, 0.18), 80);
+        this.playTone(680, 'square', 0.15, 0.18, true, 0.08);
     }
 
     spawn() {
+        if (!this.ready()) return;
         this.playTone(440, 'triangle', 0.1, 0.1);
-        setTimeout(() => this.playTone(587.33, 'triangle', 0.15, 0.12), 60);
-        setTimeout(() => this.playTone(880, 'sine', 0.18, 0.1), 120);
+        this.playTone(587.33, 'triangle', 0.15, 0.12, true, 0.06);
+        this.playTone(880, 'sine', 0.18, 0.1, true, 0.12);
     }
 
     victory() {
+        if (!this.ready()) return;
         const notes = [523.25, 659.25, 783.99, 1046.50];
         notes.forEach((freq, idx) => {
-            setTimeout(() => this.playTone(freq, 'triangle', 0.3, 0.2), idx * 120);
+            this.playTone(freq, 'triangle', 0.3, 0.2, true, idx * 0.12);
         });
     }
 
     defeat() {
+        if (!this.ready()) return;
         const notes = [440, 370, 311, 220];
         notes.forEach((freq, idx) => {
-            setTimeout(() => this.playTone(freq, 'sawtooth', 0.35, 0.15), idx * 140);
+            this.playTone(freq, 'sawtooth', 0.35, 0.15, true, idx * 0.14);
         });
     }
 }
@@ -2435,8 +2461,77 @@ class GameEngine extends GameState {
  */
 const MATE = 100000;
 const MATE_THRESHOLD = MATE - 1000;
+/**
+ * Shared hard gameplay search budget. The review profile aliases this object,
+ * so a game move and its post-game analysis run the same iterative-deepening
+ * search (depth, soft/hard deadlines and root promotion/check extensions).
+ */
+const HARD_SEARCH_PROFILE = Object.freeze({
+    maxDepth: 4,
+    softMs: 1500,
+    hardMs: 2000
+});
 const RESERVE_WEIGHT = 0.9;
 const DELAYED_WEIGHT = 0.9;
+
+/**
+ * Deterministic fair-bank seed derived only from the visible position: board,
+ * reserves, delayed spawns, the multiset of bank cards and side to move (plus
+ * whether the bank preview is visible). The hidden deck *order* is deliberately
+ * excluded, so the same visible position gets the same search scenario in
+ * gameplay and in the post-game review (where the deck is restored from the
+ * snapshot). This replaces an unseeded random shuffle that could pick a
+ * different scenario for every search.
+ */
+function positionSearchSeed(state, color, bankVisible = false) {
+    const parts = [];
+    const pieceKey = piece => piece
+        ? `${piece.type || ''}:${piece.color || ''}:${piece.suit || ''}:${piece.squareColor || ''}`
+        : '.';
+    if (state && state.board && typeof state.board.getPiece === 'function') {
+        for (let r = 0; r < 8; r++) {
+            for (let c = 0; c < 8; c++) {
+                parts.push(pieceKey(state.board.getPiece(r, c)));
+            }
+        }
+    }
+    const reserveKey = list => (Array.isArray(list) ? list : [])
+        .map(pieceKey).join(',');
+    parts.push(`wR:${reserveKey(state && state.whiteReserve)}`);
+    parts.push(`bR:${reserveKey(state && state.blackReserve)}`);
+    const delayed = state && Array.isArray(state.delayedSpawns)
+        ? state.delayedSpawns : [];
+    parts.push('d:' + delayed
+        .map(entry => `${entry && entry.player ? entry.player : ''}=${pieceKey(entry && entry.piece)}`)
+        .join(','));
+    // Bank cards are hashed as a sorted multiset: only the known composition
+    // is visible, never the hidden deck order.
+    const deck = state && Array.isArray(state.deck)
+        ? state.deck.map(pieceKey).sort()
+        : [];
+    parts.push('deck:' + deck.join(','));
+    const config = state && state.gameConfig;
+    if (config) {
+        const suits = Array.isArray(config.suits) ? [...config.suits].sort().join(',') : '';
+        const pieces = Array.isArray(config.pieces) ? [...config.pieces].sort().join(',') : '';
+        parts.push(`config:${suits}|${pieces}|${config.bankSize || 0}`);
+    }
+    parts.push(`turn:${(color || (state && state.turn) || '')}`);
+    parts.push(`suits:${state && state.suitsResolved ? 1 : 0}${state && state.suitsReset ? 1 : 0}`);
+    parts.push(`bankVisible:${bankVisible ? 1 : 0}`);
+    const text = parts.join('|');
+    let hash = 2166136261 >>> 0;
+    for (let i = 0; i < text.length; i++) {
+        hash ^= text.charCodeAt(i);
+        hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    hash ^= hash >>> 16;
+    hash = Math.imul(hash, 0x85EBCA6B) >>> 0;
+    hash ^= hash >>> 13;
+    hash = Math.imul(hash, 0xC2B2AE35) >>> 0;
+    hash ^= hash >>> 16;
+    return hash >>> 0;
+}
 
 // Precomputed positional terms for evaluateBoard(): the centre bonus per
 // square and the pawn advance bonus per rank. Both were recomputed with
@@ -2458,6 +2553,12 @@ for (let r = 0; r < 8; r++) {
 const TT_MAX_ENTRIES = 200000;
 const MAX_QDEPTH_HARD = 6;
 const MAX_QDEPTH_MEDIUM = 4;
+// Forced check replies may continue past the normal quiescence horizon, but
+// only up to a separate (small) limit. At the absolute limit the score keeps
+// an explicit penalty for being in check instead of the calm stand-pat value.
+const MAX_QCHECK_HARD = 4;
+const MAX_QCHECK_MEDIUM = 2;
+const Q_CHECK_PENALTY = 50;
 const Q_DELTA = 200;
 const MAX_EXTENSIONS = 2;
 
@@ -2511,7 +2612,9 @@ class ChessDurakAI {
      *
      * Optional `options`:
      * - `rand`: RNG function used for medium noise (default Math.random);
-     * - `seed`: seed for the fair-bank shuffle (default random);
+     * - `seed`: seed for the fair-bank shuffle; omitted/null derives it
+     *   deterministically from the visible position (`positionSearchSeed`), so
+     *   gameplay and review see the same scenario;
      * - `fairBank`: set to false to restore the old "see the deck" behaviour;
      * - `bankVisible`: true when the next bank cards are shown to both
      *   players; pins only those cards at the root and fair-shuffles the rest.
@@ -2520,6 +2623,10 @@ class ChessDurakAI {
      * - `state`: analyze this GameState instead of `this.engine` (the object
      *   must provide `cloneState()`, i.e. be a GameState);
      * - `maxDepth`, `softMs`, `hardMs`: per-call search budget overrides;
+     * - `rootMove` + `rootPromotion`: restrict the search to one legal root
+     *   move (same root promotion/check extension and seed as a full root
+     *   search). Used by review to score the played move at exactly the same
+     *   depth/profile instead of ranking every root move;
      * - `collectScores`: also return the exact score of every root move of the
      *   last completed iteration (disables root alpha pruning);
      * - `focusPromotion`: review hint `{ type, suit, from?, to? }`; the played
@@ -2544,6 +2651,18 @@ class ChessDurakAI {
         }
         const legalMoves = GameRules.getAllLegalMoves(root.board, color);
         if (legalMoves.length === 0) return null;
+
+        // Optional single-root-move mode: the played move is scored by the
+        // same search profile/seed/root extension as the best-move search.
+        let forcedMove = null;
+        if (options.rootMove && options.rootMove.from && options.rootMove.to) {
+            const wanted = options.rootMove;
+            forcedMove = legalMoves.find(move =>
+                move.from.r === wanted.from.r && move.from.c === wanted.from.c &&
+                move.to.r === wanted.to.r && move.to.c === wanted.to.c
+            ) || null;
+            if (!forcedMove) return null;
+        }
 
         const opponentColor = color === 'white' ? 'black' : 'white';
 
@@ -2573,23 +2692,35 @@ class ChessDurakAI {
         // copy before the search removes the "peek at the top card" effect.
         // When the bank preview is visible, only the two shown cards are pinned
         // at the top; the rest of the deck stays an unknown fair shuffle.
+        // Derive the omitted seed from the visible position so the same
+        // position searches the same bank scenario in gameplay and review.
+        // The derived shuffle starts from a canonical deck order so the hidden
+        // order never leaks into the search scenario. Tests/benchmarks that
+        // pass an explicit `seed` keep the historical raw-deck shuffle.
+        const derivedSeed = options.seed === undefined || options.seed === null;
+        const bankSeed = derivedSeed
+            ? positionSearchSeed(root, color, options.bankVisible === true)
+            : options.seed;
         if (options.fairBank !== false) {
             root.deck = options.bankVisible === true
-                ? this.buildVisibleBankDeck(root, options.seed)
-                : this.shuffleDeck(root.deck, options.seed);
+                ? this.buildVisibleBankDeck(root, bankSeed)
+                : this.shuffleDeck(
+                    derivedSeed ? this.canonicalBankRemainder(root.deck) : root.deck,
+                    bankSeed
+                );
         }
 
         const isHard = (difficulty === 'hard');
         const requestedDepth = Number.isFinite(options.maxDepth)
             ? Math.max(1, Math.trunc(options.maxDepth))
-            : (isHard ? 4 : 3);
+            : (isHard ? HARD_SEARCH_PROFILE.maxDepth : 3);
         const maxDepth = requestedDepth;
         const softMs = Number.isFinite(options.softMs)
             ? Math.max(1, options.softMs)
-            : (isHard ? 1500 : 800);
+            : (isHard ? HARD_SEARCH_PROFILE.softMs : 800);
         const hardMs = Number.isFinite(options.hardMs)
             ? Math.max(softMs, options.hardMs)
-            : Math.max(softMs, isHard ? 2000 : 800);
+            : Math.max(softMs, isHard ? HARD_SEARCH_PROFILE.hardMs : 800);
         const collectScores = options.collectScores === true;
         this._shouldStop = typeof options.shouldStop === 'function'
             ? options.shouldStop
@@ -2624,7 +2755,8 @@ class ChessDurakAI {
 
         // Ordering is computed once per root call; it uses `rand` only for
         // medium noise and never consumes the state RNG.
-        const orderedMoves = this.orderMoves(root, legalMoves, color, isHard, 0, null);
+        const searchMoves = forcedMove ? [forcedMove] : legalMoves;
+        const orderedMoves = this.orderMoves(root, searchMoves, color, isHard, 0, null);
 
         // Root candidates are legal moves. The iterative deepening runs over
         // one candidate per legal move, so promotion variants do not reduce
@@ -2632,17 +2764,26 @@ class ChessDurakAI {
         // are evaluated after the last completed depth in
         // `expandPromotionScores()` — same depth, independent TT (M13/R1+R2+R3).
         const rootCandidates = [];
-        for (const move of orderedMoves) {
-            const promotion = collectScores
-                ? this.getPromotionChoice(root, move, color)
-                : null;
+        if (forcedMove) {
             rootCandidates.push({
-                move,
-                // The base promotion choice is the AI's Q/suit; alternatives
-                // are added as extra root scores below. `undefined` means
-                // "decide inside the loop" for the game path.
-                promotionChoice: collectScores ? promotion : undefined
+                move: forcedMove,
+                promotionChoice: options.rootPromotion !== undefined
+                    ? options.rootPromotion
+                    : undefined
             });
+        } else {
+            for (const move of orderedMoves) {
+                const promotion = collectScores
+                    ? this.getPromotionChoice(root, move, color)
+                    : null;
+                rootCandidates.push({
+                    move,
+                    // The base promotion choice is the AI's Q/suit; alternatives
+                    // are added as extra root scores below. `undefined` means
+                    // "decide inside the loop" for the game path.
+                    promotionChoice: collectScores ? promotion : undefined
+                });
+            }
         }
 
         let bestCandidate = null;
@@ -2714,12 +2855,17 @@ class ChessDurakAI {
                 } else if (state.status === 'stalemate' || state.status === 'repetition') {
                     score = 0;
                 } else {
-                    // Only a promotion is extended at the root: every root
-                    // move must be searched at the same depth, otherwise the
-                    // collected scores (game review) are not comparable
+                    // A promotion is extended at the root on every path. In
+                    // game search a check-giving root move is extended too, so
+                    // forcing checks are searched at the same effective depth
+                    // as inside the tree. `collectScores` keeps every root
+                    // move at the same depth so review scores stay comparable
                     // (§17.14 / §18 ai-strengthening).
                     let rootExtension = 0;
                     if (core.isPromotion) rootExtension++;
+                    if (!collectScores && core.opponentInCheck && rootExtension < MAX_EXTENSIONS) {
+                        rootExtension++;
+                    }
 
                     // `collectScores` needs independent, equally deep root
                     // scores: a shared TT lets earlier moves prime later ones.
@@ -3316,9 +3462,11 @@ class ChessDurakAI {
     }
 
     /**
-     * One root candidate at an already fixed depth: apply, resolve terminal
-     * states, then mini-max. A promotion keeps the same +1 root extension as
-     * the main loop. `null` means the search aborted.
+     * One review (`collectScores`) root candidate at an already fixed depth:
+     * apply, resolve terminal states, then mini-max. A promotion keeps the
+     * same +1 root extension as the main loop; checks are never extended here
+     * so every review root score stays at the same depth. `null` means the
+     * search aborted.
      */
     scoreRootCandidate(root, move, promotionChoice, depth, color, isHard) {
         const state = root.cloneState();
@@ -3523,9 +3671,12 @@ class ChessDurakAI {
 
     /**
      * Quiescence search: resolves forced captures and promotions (and every
-     * legal reply while in check) before evaluating a leaf.
+     * legal reply while in check) before evaluating a leaf. Check replies are
+     * never ended with a calm stand-pat: past the normal horizon they use the
+     * separate `checkDepth` limit, and at that absolute limit the returned
+     * static score carries an explicit penalty for the side in check.
      */
-    quiesce(state, alpha, beta, myColor, opponentColor, isHard, ply, qdepth, prefetchedMoves = null) {
+    quiesce(state, alpha, beta, myColor, opponentColor, isHard, ply, qdepth, prefetchedMoves = null, checkDepth = 0) {
         this._searchNodes++;
         if (ply > this._maxPly) this._maxPly = ply;
 
@@ -3537,6 +3688,9 @@ class ChessDurakAI {
         const standPat = this.evaluateState(state, myColor, opponentColor, isHard);
         const maximizing = state.turn === myColor;
         const inCheck = GameRules.isKingInCheck(state.board, state.turn);
+        const checkPenalized = () => maximizing
+            ? standPat - Q_CHECK_PENALTY
+            : standPat + Q_CHECK_PENALTY;
 
         // A side in check cannot "stand pat".
         if (!inCheck) {
@@ -3550,17 +3704,31 @@ class ChessDurakAI {
         }
 
         const maxQDepth = isHard ? MAX_QDEPTH_HARD : MAX_QDEPTH_MEDIUM;
-        if (qdepth >= maxQDepth || this.timeUp()) return standPat;
+        const maxCheckDepth = isHard ? MAX_QCHECK_HARD : MAX_QCHECK_MEDIUM;
+        const pastQDepth = qdepth >= maxQDepth;
+        const checkLimitReached = pastQDepth && checkDepth >= maxCheckDepth;
+
+        // Outside check the normal quiescence horizon still ends the search.
+        if (pastQDepth && !inCheck) return standPat;
+        if (!inCheck && this.timeUp()) return standPat;
 
         const currentColor = state.turn;
         const legalMoves = prefetchedMoves ||
             GameRules.getAllLegalMoves(state.board, currentColor);
 
+        // Mate/stalemate is detected before the check limit: a side in check
+        // with no legal moves must never be scored as a penalised stand-pat.
         if (legalMoves.length === 0) {
             return inCheck
                 ? (maximizing ? -MATE + ply : MATE - ply)
                 : 0;
         }
+
+        // Under check, forced replies continue past the normal horizon up to
+        // the separate check-depth limit. At that absolute limit (or on a
+        // timeout under check) the static score keeps an explicit penalty for
+        // the side in check — never the calm stand-pat value.
+        if (inCheck && (checkLimitReached || this.timeUp())) return checkPenalized();
 
         // In check every legal answer is a forced continuation; otherwise
         // only captures and promotions are considered.
@@ -3569,13 +3737,17 @@ class ChessDurakAI {
             : legalMoves.filter(move => move.isCapture ||
                 this.isPromotionMove(state, move, currentColor));
 
-        if (candidates.length === 0) return standPat;
+        if (candidates.length === 0) return inCheck ? checkPenalized() : standPat;
 
         const ordered = this.orderMoves(state, candidates, currentColor, isHard, ply, null);
         let best = inCheck ? (maximizing ? -Infinity : Infinity) : standPat;
+        const nextCheckDepth = pastQDepth ? checkDepth + 1 : 0;
 
         for (const move of ordered) {
-            if (this.timeUp()) return best;
+            if (this.timeUp()) {
+                if (best === Infinity || best === -Infinity) return checkPenalized();
+                return best;
+            }
 
             const victim = state.board.getPiece(move.to.r, move.to.c);
 
@@ -3602,7 +3774,7 @@ class ChessDurakAI {
             } else {
                 score = this.quiesce(
                     next, alpha, beta, myColor, opponentColor,
-                    isHard, ply + 1, qdepth + 1, core.opponentMoves
+                    isHard, ply + 1, qdepth + 1, core.opponentMoves, nextCheckDepth
                 );
             }
 
@@ -3733,17 +3905,15 @@ class ChessDurakAI {
      * Board heuristic evaluation function.
      *
      * Both levels get material, centre control, pawn advancement and basic
-     * king safety. Hard additionally gets a single-pass threat matrix,
-     * suit-control terms, mobility and pawn structure.
+     * king safety. Hard ensures the score is strictly zero-sum: every term is
+     * evaluated for each side with the same function and the opponent's value
+     * is subtracted, so `evaluateState(pos, white, black) ==
+     * -evaluateState(pos, black, white)` up to floating point.
      */
     evaluateBoard(board, myColor, opponentColor, isHard) {
         let score = 0;
-
-        const myPieces = [];
-        const oppPieces = [];
-        let myKing = null;
-        let oppKing = null;
-
+        const piecesByColor = { white: [], black: [] };
+        const kings = { white: null, black: null };
         const grid = board.grid;
 
         for (let r = 0; r < 8; r++) {
@@ -3763,149 +3933,84 @@ class ChessDurakAI {
                 }
 
                 const totalVal = val + positionalBonus + advanceBonus;
-
-                if (piece.color === myColor) {
-                    score += totalVal;
-                    myPieces.push({ piece, r, c, val });
-                } else {
-                    score -= totalVal;
-                    oppPieces.push({ piece, r, c, val });
-                }
-
-                if (piece.type === 'K') {
-                    if (piece.color === myColor) myKing = { r, c };
-                    else oppKing = { r, c };
-                }
+                if (piece.color === myColor) score += totalVal;
+                else score -= totalVal;
+                piecesByColor[piece.color].push({ piece, r, c, val });
+                if (piece.type === 'K') kings[piece.color] = { r, c };
             }
         }
 
         // King safety (both levels). The king value itself cancels out; the
         // separate term only models structure and exposure.
-        score += this.kingSafetyScore(board, myColor, myKing);
-        score -= this.kingSafetyScore(board, opponentColor, oppKing);
+        score += this.kingSafetyScore(board, myColor, kings[myColor]);
+        score -= this.kingSafetyScore(board, opponentColor, kings[opponentColor]);
 
         // No flat `±150` for a check: Chess Durak has no material value for
         // tempo, and quiescence already expands every check, so the bonus
         // rarely reached a leaf. It only skewed the root ordering.
-
         if (!isHard) return score;
 
         // ANALYTICAL MODE (Hard): one pass per side over pseudo-legal moves.
-        const myAt = new Array(64).fill(-1);
-        for (let i = 0; i < myPieces.length; i++) {
-            const piece = myPieces[i];
-            myAt[piece.r * 8 + piece.c] = i;
-        }
-        const oppAt = new Array(64).fill(-1);
-        for (let i = 0; i < oppPieces.length; i++) {
-            const piece = oppPieces[i];
-            oppAt[piece.r * 8 + piece.c] = i;
-        }
-
-        let myKingPressure = 0;
-        let enemyMobility = 0;
+        // Every term is computed by the same helper for both colors and then
+        // subtracted, which makes the hard evaluation zero-sum by construction.
         const moveR = this._moveR;
         const moveC = this._moveC;
         const moveCap = this._moveCap;
+        const evaluateSide = (color) => {
+            const oppColor = color === 'white' ? 'black' : 'white';
+            const ownPieces = piecesByColor[color];
+            const oppPieces = piecesByColor[oppColor];
+            const oppKing = kings[oppColor];
+            const oppAt = new Array(64).fill(-1);
+            for (let i = 0; i < oppPieces.length; i++) {
+                oppAt[oppPieces[i].r * 8 + oppPieces[i].c] = i;
+            }
 
-        // Enemy threats against my material and my king. Moves are written into
-        // reusable buffers: no per-piece closure and no per-move objects.
-        for (const oppP of oppPieces) {
-            const attackerWeight = 320 / (oppP.val + 320);
-            const nMoves = GameRules.fillPseudoLegalMoves(
-                board, oppP.r, oppP.c, moveR, moveC, moveCap
-            );
-            enemyMobility += nMoves;
-            for (let i = 0; i < nMoves; i++) {
-                const mr = moveR[i];
-                const mc = moveC[i];
-                if (moveCap[i] === 1) {
-                    const targetIndex = myAt[mr * 8 + mc];
-                    if (targetIndex !== -1) {
-                        const threatened = myPieces[targetIndex];
-                        if (threatened.piece.type !== 'K') {
-                            // A cheap attacker makes a threat more dangerous.
-                            score -= threatened.val * 0.65 * (0.6 + 0.4 * attackerWeight);
+            let mobility = 0;
+            let capturePressure = 0;
+            let kingPressure = 0;
+            for (const ownP of ownPieces) {
+                const nMoves = GameRules.fillPseudoLegalMoves(
+                    board, ownP.r, ownP.c, moveR, moveC, moveCap
+                );
+                mobility += nMoves;
+                for (let i = 0; i < nMoves; i++) {
+                    const mr = moveR[i];
+                    const mc = moveC[i];
+                    if (moveCap[i] === 1) {
+                        const targetIndex = oppAt[mr * 8 + mc];
+                        if (targetIndex !== -1) {
+                            const target = oppPieces[targetIndex];
+                            if (target.piece.type !== 'K') {
+                                capturePressure += target.val * 0.6;
+                            }
                         }
                     }
-                }
-                if (myKing) {
-                    const dist = Math.abs(mr - myKing.r) + Math.abs(mc - myKing.c);
-                    if (dist <= 2) myKingPressure += (3 - dist);
-                }
-            }
-        }
-        score -= myKingPressure * 5;
-
-        let myMobility = 0;
-        let suitTargets = 0;
-        const mySuits = new Set();
-        const suitSets = { spades: false, clubs: false, hearts: false, diamonds: false };
-
-        // My attacks, suit coverage and pressure on the enemy king.
-        for (const myP of myPieces) {
-            if (myP.piece.suit) mySuits.add(myP.piece.suit);
-            let hasCapture = false;
-            const nMoves = GameRules.fillPseudoLegalMoves(
-                board, myP.r, myP.c, moveR, moveC, moveCap
-            );
-            myMobility += nMoves;
-            for (let i = 0; i < nMoves; i++) {
-                const mr = moveR[i];
-                const mc = moveC[i];
-                if (moveCap[i] === 1) {
-                    const targetIndex = oppAt[mr * 8 + mc];
-                    if (targetIndex !== -1) {
-                        hasCapture = true;
-                        const targetOpp = oppPieces[targetIndex];
-                        if (targetOpp.piece.type !== 'K') {
-                            score += targetOpp.val * 0.6;
-                        }
+                    if (oppKing) {
+                        const dist = Math.abs(mr - oppKing.r) + Math.abs(mc - oppKing.c);
+                        if (dist <= 2) kingPressure += (3 - dist);
                     }
                 }
-                if (oppKing) {
-                    const dist = Math.abs(mr - oppKing.r) + Math.abs(mc - oppKing.c);
-                    if (dist <= 2) score += (3 - dist) * 3;
-                }
             }
+            return { mobility, capturePressure, kingPressure };
+        };
 
-            if (myP.piece.type !== 'K') {
-                if (hasCapture) {
-                    score += 10;
-                    if (myP.piece.suit && myP.piece.suit in suitSets) {
-                        suitSets[myP.piece.suit] = true;
-                    }
-                } else if (myP.piece.suit) {
-                    // Dead weight: a suited piece with no target of its suit.
-                    score -= 8;
-                }
-            }
-        }
-
-        for (const suit of Object.keys(suitSets)) {
-            if (suitSets[suit]) suitTargets++;
-        }
-        score += suitTargets * 10;
-        score += mySuits.size * 4;
-
-        // Opponent suit monopoly that I cannot answer.
-        const oppSuits = new Set();
-        for (const oppP of oppPieces) {
-            if (oppP.piece.suit) oppSuits.add(oppP.piece.suit);
-        }
-        let unmatched = 0;
-        for (const suit of oppSuits) {
-            if (!mySuits.has(suit)) unmatched++;
-        }
-        score -= unmatched * 8;
+        const mine = evaluateSide(myColor);
+        const theirs = evaluateSide(opponentColor);
+        score += mine.capturePressure - theirs.capturePressure;
+        score += (mine.kingPressure - theirs.kingPressure) * 3;
 
         // Mobility difference, capped so it never dominates material.
-        const mobility = (myMobility - enemyMobility) * 2;
+        const mobility = (mine.mobility - theirs.mobility) * 2;
         score += Math.max(-60, Math.min(60, mobility));
 
         // Pawn structure.
-        score += this.pawnStructureScore(myPieces, myColor, oppPieces);
-        score -= this.pawnStructureScore(oppPieces, opponentColor, myPieces);
+        score += this.pawnStructureScore(
+            piecesByColor[myColor], myColor, piecesByColor[opponentColor]
+        );
+        score -= this.pawnStructureScore(
+            piecesByColor[opponentColor], opponentColor, piecesByColor[myColor]
+        );
 
         return score;
     }
@@ -3924,13 +4029,14 @@ class ChessDurakAI {
 /** Hard limit of half-moves kept in a review session (spec §5.2). */
 const REVIEW_MAX_PLIES = 300;
 
-/** One exact analysis profile for every reviewed position (spec §6.2). */
-const REVIEW_PROFILE = Object.freeze({
-    maxDepth: 5,
-    softMs: 1500,
-    hardMs: 3000,
-    seed: 0x5EED
-});
+/**
+ * The review uses the same search profile as gameplay hard: one shared object
+ * (maxDepth 4, softMs 1500, hardMs 2000). The fair-bank seed is derived from
+ * the visible position inside `findBestMove()` and root check/promotion
+ * extensions are active, so analysis and gameplay evaluate the position with
+ * the same search instead of a slower full-width `collectScores` pass.
+ */
+const REVIEW_PROFILE = HARD_SEARCH_PROFILE;
 
 /**
  * Extra time for one retry of the played-move search. A dense reply position
@@ -3943,6 +4049,7 @@ const PLAYED_RETRY_MS = 1500;
 /** Quality badges (spec §4.3). Icons never rely on colour alone. */
 const REVIEW_BADGES = Object.freeze({
     best: { key: 'best', icon: '★', label: 'Лучший ход' },
+    'near-best': { key: 'near-best', icon: '☆', label: 'Один из лучших ходов' },
     good: { key: 'good', icon: '✓', label: 'Хороший ход' },
     inaccuracy: { key: 'inaccuracy', icon: '?!', label: 'Неточность' },
     mistake: { key: 'mistake', icon: '?', label: 'Ошибка' },
@@ -3954,6 +4061,14 @@ const REVIEW_BADGES = Object.freeze({
     pending: { key: 'pending', icon: '…', label: 'Анализ не готов' },
     error: { key: 'error', icon: '—', label: 'Не удалось посчитать' }
 });
+
+/**
+ * Scores are centipawns, often fractional after evaluation. A move whose
+ * score (and root entry) matches the best within this tolerance counts as
+ * the exact best move; a different move with a small loss (<= 30) gets the
+ * distinct `near-best` badge instead of «Лучший ход».
+ */
+const REVIEW_BEST_EPSILON = 1e-6;
 
 const FILES = 'abcdefgh';
 
@@ -4045,8 +4160,14 @@ function mateMovesForLabel(score) {
  * Maps a score loss to a badge. Mate scores bypass the centipawn thresholds
  * and are split by distance: an immediate mate, a forced mate in N, a missed
  * mate and the opponent's forced mate read differently (§17.11).
+ *
+ * `exactBest` is the result of comparing the played root move (squares and
+ * promotion type+suit) with every top-scoring root move. When omitted, only
+ * a numerically equal score is treated as best (keeps the pure helper useful
+ * for direct score tests); a different move that loses 1–30 cp is
+ * `near-best`, never «Лучший ход».
  */
-function classifyReview(loss, bestScore, playedScore) {
+function classifyReview(loss, bestScore, playedScore, exactBest = null) {
     const playedDistance = mateDistance(playedScore);
     const bestDistance = mateDistance(bestScore);
     // Positive mate score = the mover mates; a negative one means the
@@ -4059,7 +4180,15 @@ function classifyReview(loss, bestScore, playedScore) {
     }
     if (playedDistance !== null) return REVIEW_BADGES.mated;
     if (!Number.isFinite(loss)) return REVIEW_BADGES.error;
-    if (loss <= 30) return REVIEW_BADGES.best;
+    // «Лучший ход» is reserved for the exact best move: the played root move
+    // must match a top-scoring root entry (squares + promotion) and lose at
+    // most an epsilon. Any other move, even with a tiny 1–30 cp loss and an
+    // equal-looking score, is only one of the best moves — never «Лучший ход».
+    if ((exactBest === true && loss <= REVIEW_BEST_EPSILON) ||
+        (exactBest === null && loss <= REVIEW_BEST_EPSILON)) {
+        return REVIEW_BADGES.best;
+    }
+    if (loss <= 30) return REVIEW_BADGES['near-best'];
     if (loss <= 90) return REVIEW_BADGES.good;
     if (loss <= 200) return REVIEW_BADGES.inaccuracy;
     if (loss <= 500) return REVIEW_BADGES.mistake;
@@ -4276,9 +4405,46 @@ function sameSquare(a, b) {
         a.from.r === b.from.r && a.from.c === b.from.c &&
         a.to.r === b.to.r && a.to.c === b.to.c;
 }
+
+/** Normalizes `{ type, suit }` / a type string to a promotion choice or null. */
+function normalizePromotion(value) {
+    if (!value) return null;
+    if (typeof value === 'string') {
+        return value ? { type: value, suit: null } : null;
+    }
+    if (!value.type) return null;
+    return { type: value.type, suit: value.suit || null };
+}
+
+/** Promotions are equal only with the same piece type and (active) suit. */
+function samePromotion(a, b) {
+    const pa = normalizePromotion(a);
+    const pb = normalizePromotion(b);
+    if (!pa || !pb) return !pa && !pb;
+    return pa.type === pb.type && (pa.suit || null) === (pb.suit || null);
+}
+
+/**
+ * Exact move identity for review: the same from/to squares and the same
+ * promotion choice (type + suit). Non-promotions compare as null.
+ */
+function sameReviewMove(a, b, aPromotion = undefined, bPromotion = undefined) {
+    if (!sameSquare(a, b)) return false;
+    const ap = aPromotion === undefined ? a.promotionChoice : aPromotion;
+    const bp = bPromotion === undefined ? b.promotionChoice : bPromotion;
+    return samePromotion(ap, bp);
+}
 function squareName(square) {
     if (!square) return '??';
     return `${FILES[square.c] || '?'}${8 - square.r}`;
+}
+
+/** Human promotion notation: `Q♠`, `N♣`, `Q` (suitless). */
+function promotionLabel(promotion) {
+    const promo = normalizePromotion(promotion);
+    if (!promo) return '—';
+    const suit = promo.suit && SUITS[promo.suit] ? SUITS[promo.suit].symbol : '';
+    return `${promo.type}${suit}`;
 }
 
 /**
@@ -5143,75 +5309,68 @@ class ReviewController {
         }
 
         const state = hydrateSnapshot(snapshot);
+        const profile = REVIEW_PROFILE;
+        const fairBank = !session.retrospective;
+        const bankVisible = !isBankHiddenSession(session);
+        const shouldStop = () => this.cancelled || !!(run && run.cancelled);
         const ai = new ChessDurakAI(state);
-        const result = await ai.findBestMove(ply.color, 'hard', {
-            state,
-            maxDepth: REVIEW_PROFILE.maxDepth,
-            softMs: REVIEW_PROFILE.softMs,
-            hardMs: REVIEW_PROFILE.hardMs,
-            fairBank: !session.retrospective,
-            bankVisible: !isBankHiddenSession(session),
-            seed: REVIEW_PROFILE.seed,
-            collectScores: true,
-            focusPromotion: ply.promotionChoice && ply.promotionChoice.type
-                ? {
-                    type: ply.promotionChoice.type,
-                    suit: ply.promotionChoice.suit || null,
-                    from: { ...ply.from },
-                    to: { ...ply.to }
-                }
-                : null,
-            shouldStop: () => this.cancelled || !!(run && run.cancelled)
-        });
 
+        // 1. Best move: the ordinary fast alpha-beta search on the shared
+        // hard profile (same depth/budget, position-derived seed and root
+        // promotion/check extensions as gameplay), without collectScores.
+        const bestResult = await ai.findBestMove(ply.color, 'hard', {
+            state,
+            maxDepth: profile.maxDepth,
+            softMs: profile.softMs,
+            hardMs: profile.hardMs,
+            fairBank,
+            bankVisible,
+            withStats: true,
+            shouldStop
+        });
         if (this.cancelled || (run && run.cancelled)) return null;
-        if (!result || !Array.isArray(result.scores) || result.scores.length === 0) {
+        if (!bestResult || !bestResult.from || !bestResult.to ||
+            !Number.isFinite(bestResult.score) ||
+            !Number.isInteger(bestResult.depthCompleted) ||
+            bestResult.depthCompleted < 1) {
             return { error: true, message: 'Поиск не завершил ни одной итерации' };
         }
 
-        const promotion = ply.promotionChoice && ply.promotionChoice.type
-            ? ply.promotionChoice.type
+        const bestDepth = bestResult.depthCompleted;
+        const bestScore = bestResult.score;
+        const bestMove = {
+            from: { ...bestResult.from },
+            to: { ...bestResult.to }
+        };
+        const bestPromotion = normalizePromotion(bestResult.promotionChoice) ||
+            promotionForMove(state.board, bestMove, ply.color);
+        const chosenPromotion = normalizePromotion(ply.promotionChoice);
+        const basePlayedPromotion = promotionForMove(state.board, ply, ply.color);
+        const playedPromotion = basePlayedPromotion
+            ? (chosenPromotion || basePlayedPromotion)
             : null;
-        // A promotion is matched by squares *and* by its full choice (type and
-        // suit): the player picks both, and the root list now scores every
-        // type × active suit. `promotionForMove` only fills a legacy snapshot
-        // that lost its choice (the engine's default is Q).
-        const playedPromotion = promotion
-            ? { type: promotion, suit: ply.promotionChoice.suit || null }
-            : promotionForMove(state, ply, ply.color);
-        const promotionSuit = playedPromotion ? playedPromotion.suit : null;
-        const playedEntry = result.scores.find(entry => {
-            if (!sameSquare(entry.move, ply)) return false;
-            const entryPromotion = entry.promotionChoice && entry.promotionChoice.type
-                ? entry.promotionChoice
-                : null;
-            if (playedPromotion) {
-                return !!entryPromotion &&
-                    entryPromotion.type === playedPromotion.type &&
-                    (entryPromotion.suit || null) === promotionSuit;
-            }
-            return entryPromotion === null;
-        });
+        const legalMoves = GameRules.getAllLegalMoves(state.board, ply.color);
+        const legalPlayed = legalMoves.find(move => sameSquare(move, ply)) || null;
 
         let playedScore;
-        let rank = null;
+        let playedDepth = null;
         let fallback = false;
-        if (playedPromotion) {
-            // R1/S1 (M13): the played promotion is scored by its own search on
-            // REVIEW_PROFILE with the exact type and suit. The base root list
-            // may only reach depth 2–3, so using its entry would compare
-            // different depths; the card's loss/badge must use this reference.
-            playedScore = await this.scorePlayedMove(
-                state, ply, REVIEW_PROFILE, playedPromotion, run);
+        if (legalPlayed) {
+            // 2. Played move: a separate search forced onto that single root
+            // move. It starts from the same root position and seed, so the
+            // hidden deck scenario, profile and root extensions match the
+            // best-move search and the two scores are directly comparable.
+            const forced = await this.scorePlayedRoot(
+                state, ply, playedPromotion, profile, bestDepth, run);
             if (this.cancelled || (run && run.cancelled)) return null;
-            if (playedScore === null || !Number.isFinite(playedScore)) {
+            if (!forced || !Number.isFinite(forced.score)) {
                 return { error: true, message: 'Не удалось посчитать сыгранный ход' };
             }
-            rank = playedEntry ? result.scores.indexOf(playedEntry) + 1 : null;
-        } else if (playedEntry) {
-            playedScore = playedEntry.score;
-            rank = result.scores.indexOf(playedEntry) + 1;
+            playedScore = forced.score;
+            playedDepth = forced.depth;
         } else {
+            // A ply that is not a legal root move (malformed snapshot) is
+            // scored by the short fallback search; it is never an exact best.
             fallback = true;
             playedScore = await this.scoreFallback(state, ply, run);
             if (this.cancelled || (run && run.cancelled)) return null;
@@ -5220,31 +5379,34 @@ class ReviewController {
             }
         }
 
-        const bestEntry = result.scores[0];
-        const bestScore = bestEntry.score;
         const loss = Math.max(0, bestScore - playedScore);
-        const badge = classifyReview(loss, bestScore, playedScore);
+        // Exact best means the played move was searched at the same completed
+        // depth and loses nothing to the best search; ties with another move
+        // count too. Full-move identity (squares + promotion type/suit) is
+        // still kept for the card/arrows (`best`, `playedPromotion`).
+        const exactBest = !fallback &&
+            playedDepth === bestDepth &&
+            loss <= REVIEW_BEST_EPSILON;
+        const rank = exactBest ? 1 : 2;
+        const badge = classifyReview(loss, bestScore, playedScore, exactBest);
         const outcome = describeMoveOutcome(state, ply);
         // The card prints the best move with the same check/mate suffix the
         // engine writes into played notation (§17.12), so the alternative is
         // applied once here instead of on every render.
-        const bestPromotion = bestEntry.promotionChoice &&
-            bestEntry.promotionChoice.type
-            ? { ...bestEntry.promotionChoice }
-            : promotionForMove(state, bestEntry.move, ply.color);
         const bestOutcome = describeMoveOutcome(state, {
-            ...bestEntry.move,
+            ...bestMove,
             promotionChoice: bestPromotion
         });
 
         return {
-            best: bestEntry.move,
+            best: bestMove,
             bestPromotion,
-            scores: result.scores,
             bestScore,
             playedScore,
+            playedPromotion: playedPromotion ? { ...playedPromotion } : null,
             loss,
             rank,
+            exactBest,
             badge: badge.key,
             badgeLabel: badgeLabelFor(badge, bestScore, playedScore),
             inCheckBefore: outcome.inCheckBefore,
@@ -5252,9 +5414,49 @@ class ReviewController {
             givesMate: outcome.givesMate,
             bestGivesCheck: bestOutcome.givesCheck,
             bestGivesMate: bestOutcome.givesMate,
-            depth: result.depthCompleted,
+            depth: bestDepth,
+            playedDepth,
             fallback
         };
+    }
+
+    /**
+     * Score the played move by forcing the ordinary hard search onto exactly
+     * that root move at the depth completed by the best-move search. Using the
+     * same root state (and therefore the same position-derived fair-bank seed)
+     * keeps the hidden-deck scenario and root extensions identical, so the
+     * returned score is from the mover's perspective and directly comparable
+     * to `bestScore`. Retries once with extra time if that line could not
+     * finish the requested depth (M13/D8); cancellation never retries.
+     */
+    async scorePlayedRoot(state, ply, promotionChoice, profile = REVIEW_PROFILE, depth = profile.maxDepth, run = null) {
+        const session = run ? run.session : this.session;
+        const maxDepth = Math.max(1, Math.trunc(depth || profile.maxDepth));
+        const ai = new ChessDurakAI(state);
+        const search = (softMs, hardMs) => ai.findBestMove(ply.color, 'hard', {
+            state,
+            maxDepth,
+            softMs,
+            hardMs,
+            fairBank: !(session && session.retrospective),
+            bankVisible: !isBankHiddenSession(session),
+            rootMove: { from: { ...ply.from }, to: { ...ply.to } },
+            rootPromotion: promotionChoice ? { ...promotionChoice } : null,
+            withStats: true,
+            shouldStop: () => this.cancelled || !!(run && run.cancelled)
+        });
+        const valid = result => !!result && !!result.from && !!result.to &&
+            Number.isFinite(result.score) && result.aborted !== true &&
+            result.depthCompleted === maxDepth;
+        let result = await search(profile.softMs, profile.hardMs);
+        if (!valid(result) && !this.cancelled && !(run && run.cancelled)) {
+            result = await search(
+                profile.softMs + PLAYED_RETRY_MS,
+                profile.hardMs + PLAYED_RETRY_MS
+            );
+        }
+        if (!valid(result)) return null;
+        return { score: result.score, depth: result.depthCompleted };
     }
 
     /**
@@ -5294,7 +5496,6 @@ class ReviewController {
             hardMs,
             fairBank: !(session && session.retrospective),
             bankVisible: !isBankHiddenSession(session),
-            seed: REVIEW_PROFILE.seed,
             withStats: true,
             shouldStop: () => this.cancelled || !!(run && run.cancelled)
         });
@@ -5672,33 +5873,6 @@ class ReviewController {
         this.app.renderAll();
     }
 
-    /**
-     * The board speaks in `reviewMarks` now: the played move is always marked
-     * on the after-move board, the best move additionally when it differs and
-     * its analysis is ready (§17.12). The old yellow `lastMove` highlight is
-     * not reused, so both arrows keep their own colours.
-     */
-    viewOf(current) {
-        if (!current || !current.state) return null;
-        const view = Object.assign({}, current.state);
-        view.lastMove = null;
-        view.spawnEvents = [];
-        view.reviewMarks = null;
-        if (!current.move) return view;
-        const played = {
-            from: { ...current.move.from },
-            to: { ...current.move.to }
-        };
-        const analysis = current.analysis;
-        const best = analysis && !analysis.error && analysis.best &&
-            analysis.best.from && analysis.best.to &&
-            !sameSquare(analysis.best, current.move)
-            ? { from: { ...analysis.best.from }, to: { ...analysis.best.to } }
-            : null;
-        view.reviewMarks = { played, best };
-        return view;
-    }
-
     renderCurrent() {
         const current = this.getCurrent();
         if (!this.session || !current.state) return;
@@ -5746,6 +5920,90 @@ class ReviewController {
             word: white ? 'белые' : 'чёрные',
             genitive: white ? 'белых' : 'чёрных'
         };
+    }
+
+    /**
+     * Promotion actually chosen by the played move: the recorded choice, the
+     * analysed reference, or the legacy queen promotion inferred on the board.
+     */
+    playedPromotionFor(current) {
+        const move = current && current.move;
+        if (!move) return null;
+        const chosen = normalizePromotion(move.promotionChoice);
+        if (chosen) return chosen;
+        const analysis = current.analysis;
+        if (analysis && analysis.playedPromotion) {
+            const recorded = normalizePromotion(analysis.playedPromotion);
+            if (recorded) return recorded;
+        }
+        const sourceBoard = (current.before && current.before.board) ||
+            (current.state && current.state.board);
+        return promotionForMove(sourceBoard, move, move.color);
+    }
+
+    /** Best-move promotion from the analysis record, or the legacy queen fallback. */
+    bestPromotionFor(current, analysis) {
+        if (!analysis) return null;
+        if (analysis.bestPromotion) {
+            return normalizePromotion(analysis.bestPromotion);
+        }
+        const sourceBoard = (current && current.before && current.before.board) ||
+            (current && current.state && current.state.board);
+        return promotionForMove(
+            sourceBoard, analysis.best, current && current.move && current.move.color);
+    }
+
+    /**
+     * Exact best move: either the flag stored by analyzePly() or, for legacy
+     * cached records, the same rule — identical squares + promotion type/suit
+     * and a loss within epsilon.
+     */
+    isExactBestRecord(current, bestPromotion, playedPromotion) {
+        const analysis = current && current.analysis;
+        if (!analysis || analysis.error) return false;
+        if (typeof analysis.exactBest === 'boolean') return analysis.exactBest;
+        const loss = Number.isFinite(analysis.loss)
+            ? Math.max(0, analysis.loss)
+            : Math.max(0,
+                (Number(analysis.bestScore) || 0) - (Number(analysis.playedScore) || 0));
+        return loss <= REVIEW_BEST_EPSILON &&
+            sameReviewMove(
+                analysis.best, current.move,
+                bestPromotion || null, playedPromotion || null
+            );
+    }
+
+    /**
+     * The after-move board view. The played move is always marked; the best
+     * move gets its own mark only when it is a different move (squares and
+     * promotion type+suit) and its analysis is ready.
+     */
+    viewOf(current) {
+        if (!current || !current.state) return null;
+        const view = Object.assign({}, current.state);
+        view.lastMove = null;
+        view.spawnEvents = [];
+        view.reviewMarks = null;
+        if (!current.move) return view;
+        const played = {
+            from: { ...current.move.from },
+            to: { ...current.move.to }
+        };
+        const analysis = current.analysis;
+        const bestPromotion = analysis ? this.bestPromotionFor(current, analysis) : null;
+        const playedPromotion = this.playedPromotionFor(current);
+        const exactBest = analysis
+            ? this.isExactBestRecord(current, bestPromotion, playedPromotion)
+            : false;
+        const best = analysis && !analysis.error && analysis.best &&
+            analysis.best.from && analysis.best.to &&
+            !exactBest &&
+            !sameReviewMove(
+                analysis.best, current.move, bestPromotion, playedPromotion)
+            ? { from: { ...analysis.best.from }, to: { ...analysis.best.to } }
+            : null;
+        view.reviewMarks = { played, best };
+        return view;
     }
 
     /**
@@ -5970,19 +6228,38 @@ class ReviewController {
         const sourceBoard = (current.before && current.before.board) || current.state.board;
         // Review mode now scores Q/N/R/B as separate root candidates (M13), so
         // the stored promotion type is used instead of assuming a queen.
-        const bestPromotion = analysis.bestPromotion ||
-            promotionForMove(sourceBoard, analysis.best, current.move.color);
+        const bestPromotion = this.bestPromotionFor(current, analysis);
+        const playedPromotion = this.playedPromotionFor(current);
+        const exactBest = this.isExactBestRecord(current, bestPromotion, playedPromotion);
         const bestLabel = moveLabel(sourceBoard, analysis.best, bestPromotion);
         const bestSuffix = analysis.bestGivesMate ? '#' : (analysis.bestGivesCheck ? '+' : '');
+        const playedLabel = moveLabel(sourceBoard, current.move, playedPromotion);
+        const playedSuffix = analysis.givesMate ? '#' : (analysis.givesCheck ? '+' : '');
+        // `exactBest` is the single source of truth for both the badge and
+        // the card: «Лучший ход» is printed only for an exact best move. A
+        // different move (or a legacy inconsistent record) shows the real
+        // alternative instead.
+        const bestLead = exactBest ? 'Лучший ход' : 'Лучшая альтернатива';
+        const bestText = exactBest
+            ? playedLabel + playedSuffix
+            : bestLabel + bestSuffix;
+        const promotionDiff = sameSquare(analysis.best, current.move) &&
+            !samePromotion(bestPromotion, playedPromotion);
+        const promotionNote = promotionDiff
+            ? `<p class="review-current-line review-promotion-diff">` +
+              `Различие превращений: лучшее — <strong>${escapeHtml(promotionLabel(bestPromotion))}</strong>, ` +
+              `сыграно — <strong>${escapeHtml(promotionLabel(playedPromotion))}</strong>.</p>`
+            : '';
 
         const legend =
             `<p class="review-current-note review-legend">` +
             `<span class="review-legend-played review-arrow-key">— Сыграно</span> · ` +
-            `<span class="review-legend-best review-arrow-key">⇢ Лучший ход</span></p>`;
+            `<span class="review-legend-best review-arrow-key">⇢ ${bestLead}</span></p>`;
 
         refs.currentCard.innerHTML =
             `<p class="review-current-title">Ход ${current.move.index} — ${side.word} <span class="review-badge badge-${badge.key}">${badge.icon}</span> ${escapeHtml(label)}</p>` +
-            `<p class="review-current-line">Лучший ход: <strong>${escapeHtml(bestLabel + bestSuffix)}</strong></p>` +
+            `<p class="review-current-line">${bestLead}: <strong>${escapeHtml(bestText)}</strong></p>` +
+            promotionNote +
             `<p class="review-current-line">Сыграно: <strong>${played}</strong></p>` +
             legend;
     }
@@ -6003,11 +6280,22 @@ class ReviewController {
         this.showPlayedArrow(move);
         const analysis = current.analysis;
         const best = analysis && !analysis.error ? analysis.best : null;
-        if (best && best.from && best.to && !sameSquare(best, move)) {
-            this.showBestArrow(best);
-        } else {
-            this.hideBestArrow();
+        if (best && best.from && best.to) {
+            const bestPromotion = this.bestPromotionFor(current, analysis);
+            const playedPromotion = this.playedPromotionFor(current);
+            const exactBest = this.isExactBestRecord(current, bestPromotion, playedPromotion);
+            const differentMove = !sameReviewMove(
+                best, move, bestPromotion, playedPromotion);
+            // Different promotions on the same cells differ as moves, but a
+            // second arrow would just overlap the first; the card carries the
+            // promotion difference explicitly. A best move on other cells
+            // keeps its own arrow as before.
+            if (!exactBest && differentMove && !sameSquare(best, move)) {
+                this.showBestArrow(best);
+                return;
+            }
         }
+        this.hideBestArrow();
     }
 
     setArrowLine(line, move) {
@@ -6712,6 +7000,13 @@ class ChessDurakApp {
                 }
             });
         }
+
+        // Unlock Web Audio on the first explicit gesture. The start-of-game
+        // sound runs before any gesture and stays silent because no context
+        // exists yet; afterwards notes are scheduled normally.
+        const unlockAudio = () => sounds.init();
+        document.addEventListener('pointerdown', unlockAudio, { capture: true, once: true });
+        document.addEventListener('keydown', unlockAudio, { capture: true, once: true });
 
         this.dom.newGameBtn.addEventListener('click', () => this.restartGame());
         this.dom.flipBoardBtn.addEventListener('click', () => this.toggleFlipBoard());
