@@ -3119,6 +3119,12 @@ body {
     font-weight: 700;
 }
 
+.review-current-message {
+    margin: 0 0 6px;
+    color: var(--text-primary);
+    line-height: 1.4;
+}
+
 .review-current-line {
     margin: 0 0 2px;
 }

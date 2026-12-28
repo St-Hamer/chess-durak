@@ -4017,6 +4017,220 @@ class ChessDurakAI {
 }
 
 /**
+ * Chess Durak — typical post-game review messages.
+ *
+ * The catalogue is intentionally independent from the review controller:
+ * callers pass the finished analysis record and the compact situation context
+ * (or `null` when the context cannot be reconstructed). The selector is pure
+ * and never changes the record or runs a search.
+ */
+/** 27 approved message templates under stable keys. */
+const REVIEW_MESSAGES = Object.freeze({
+    'best-quiet':
+        'Вы выбрали лучший ход: анализ не нашёл более сильного продолжения, и оценка позиции не ухудшилась.',
+    'best-check':
+        'Шах оказался лучшим ходом: он вынуждает соперника отвечать и сохраняет за вами инициативу.',
+    'best-check-defense':
+        'В шахе вы нашли лучший ответ: угроза королю устранена, а оценка позиции не упала.',
+    'best-capture':
+        'Взятие — лучший ход в этой позиции: вы забираете материал, и оценка позиции не снижается.',
+    'best-promotion':
+        'Превращение пешки — лучший ход: новая фигура сразу усиливает вашу позицию.',
+    'only-legal':
+        'У вас не было выбора: это единственный легальный ход. Если позиция плоха, ошибка допущена раньше.',
+    'mate-found':
+        'Вы нашли форсированный мат: соперник не может избежать мата даже при лучшей защите.',
+    'missed-mate':
+        'У вас был форсированный мат, но этот ход его упускает. Ищите шахи и ходы, которые отнимают у короля соперника последние поля для защиты.',
+    'mate-unavoidable':
+        'Мат уже был неизбежен: даже лучший ход не спасал партию. Решающую ошибку стоит искать в предыдущих ходах, а не в этом.',
+    'mated-in-1':
+        'После этого хода соперник сразу ставит мат. Лучшая альтернатива ещё оставляла защиту — перед ходом стоило проверить все ответы-шахи соперника.',
+    'mated-forced':
+        'Этот ход позволяет сопернику форсированно заматовать. Другой ход ещё давал защиту — ищите способ прикрыть короля или перехватить инициативу.',
+    'near-best':
+        'Ход почти оптимален: он уступает лучшему примерно на {потеря} пешки. Для практической партии это хороший выбор.',
+    good:
+        'Ход неплохой, но не лучший: потеря — около {потеря} пешки. При случае сравните его с лучшей альтернативой.',
+    inaccuracy:
+        'Неточность: ход ухудшает позицию примерно на {потеря} пешки. Позиция не проиграна, но сопернику становится легче играть.',
+    mistake:
+        'Серьёзная ошибка: оценка ухудшается примерно на {потеря} пешки. Проверьте, какую угрозу соперника вы не учли перед ходом.',
+    blunder:
+        'Грубая ошибка: ход резко меняет оценку, потеря — около {потеря} пешки. В таких моментах полезно ещё раз проверить все шахи, взятия и угрозы соперника.',
+    'bad-check-defense':
+        'В шахе этот ответ уступает лучшему: потеря — около {потеря} пешки. Сначала важно устранить угрозу королю, а уже потом думать о материальной выгоде.',
+    'bad-capture':
+        'Взятие не оправдало себя: после него соперник получает более сильный ответ, и оценка позиции падает. Не каждое взятие выгодно — считайте размен до конца.',
+    'hang-pawn':
+        'Ход оставляет пешку под боем: соперник может выиграть её без равноценной компенсации. Иногда пешку отдают ради темпа, но здесь это ухудшило позицию.',
+    'hang-minor':
+        'Под боем осталась лёгкая фигура — {фигура}. Соперник может выиграть её или получить материальный перевес; проверьте, чем прикрыть фигуру или куда её отвести.',
+    'hang-rook':
+        'Ладья осталась под боем: соперник может выиграть её с выгодой для себя. Проверьте, чем прикрыть ладью или куда её отвести, — тяжёлые фигуры нельзя оставлять без защиты.',
+    'hang-queen':
+        'Ферзь оказался под боем — это самая тяжёлая потеря. Соперник может забрать его и получить решающий перевес; проверьте, была ли у ферзя безопасная клетка или защита.',
+    'missed-capture':
+        'Вы не использовали доступное взятие, хотя лучший ход начинался именно с него. Проверьте, какие фигуры соперника остались без защиты или доступны для выгодного размена.',
+    'missed-check':
+        'Лучший ход начинался с шаха: он заставлял соперника отвечать и не давал перехватить инициативу. Проверяйте форсирующие продолжения — шахи, взятия и угрозы мата.',
+    'missed-promotion':
+        'В позиции было доступно превращение пешки, но ход выбран иначе. Превращение — сильный ресурс: проверьте, не упускаете ли вы новую фигуру.',
+    'imperfect-promotion':
+        'Пешка превращена, но лучший ход был другим. Превращение стоит отложить, если оно не решает главную задачу — например, не отражает угрозу соперника.',
+    'lost-win':
+        'До хода перевес был на вашей стороне, но этот ход его упускает. Сравните его с лучшей альтернативой: возможно, стоило сыграть активнее или, наоборот, надёжнее.'
+});
+const REVIEW_MESSAGE_KEYS = Object.freeze(Object.keys(REVIEW_MESSAGES));
+
+const BAD_BADGES = new Set(['inaccuracy', 'mistake', 'blunder']);
+const KNOWN_BADGES = new Set([
+    'best', 'near-best', 'good', 'inaccuracy', 'mistake', 'blunder',
+    'mate', 'mate-in', 'missed-mate', 'mated'
+]);
+const HANG_KEYS = Object.freeze({
+    Q: 'hang-queen',
+    R: 'hang-rook',
+    N: 'hang-minor',
+    B: 'hang-minor',
+    P: 'hang-pawn'
+});
+
+function isFiniteNumber(value) {
+    return typeof value === 'number' && Number.isFinite(value);
+}
+
+const CONTEXT_KEYS = Object.freeze([
+    'legalCount', 'bestIsPromotion', 'playedIsPromotion',
+    'bestCapture', 'playedCapture', 'allowsMateIn1',
+    'opponentImmediateGain'
+]);
+
+/** An empty/foreign object is not a reconstructed situation context. */
+function isSituationContext(context) {
+    if (!context || typeof context !== 'object') return false;
+    return CONTEXT_KEYS.some(key =>
+        Object.prototype.hasOwnProperty.call(context, key));
+}
+
+/** Same two-decimal pawn format as `formatLoss()` in review.js. */
+function formatLossValue(loss) {
+    if (!isFiniteNumber(loss)) return '—';
+    if (loss >= MATE_THRESHOLD) return 'мат';
+    return (loss / 100).toFixed(2);
+}
+
+function minorPieceName(type) {
+    if (type === 'N') return 'конь';
+    if (type === 'B') return 'слон';
+    return 'фигура';
+}
+
+/**
+ * Chooses the message key from the approved cascade (first match wins).
+ * Returns `null` for a pending/error/unknown record, for an exact best move
+ * whose context is missing, and for any other case where no safe message can
+ * be chosen. A missing context still allows badge-only messages.
+ */
+function selectReviewMessageKey(record, context = null) {
+    if (!record || typeof record !== 'object' || record.error) return null;
+    const badge = record.badge;
+    if (!KNOWN_BADGES.has(badge)) return null;
+
+    const bestScore = isFiniteNumber(record.bestScore) ? record.bestScore : null;
+    const playedScore = isFiniteNumber(record.playedScore) ? record.playedScore : null;
+    const loss = isFiniteNumber(record.loss) ? record.loss : null;
+    const bad = BAD_BADGES.has(badge);
+    const hasContext = isSituationContext(context);
+
+    // 1–5. Mate situations take precedence over every other situation.
+    if (badge === 'mate' || badge === 'mate-in') return 'mate-found';
+    if (badge === 'missed-mate') return 'missed-mate';
+    if (badge === 'mated') {
+        if (bestScore !== null && bestScore <= -MATE_THRESHOLD) {
+            return 'mate-unavoidable';
+        }
+        if (bestScore !== null && bestScore > -MATE_THRESHOLD &&
+            hasContext && context.allowsMateIn1 === true) {
+            return 'mated-in-1';
+        }
+        return 'mated-forced';
+    }
+
+    if (!hasContext) {
+        // Badge-only messages remain available without a reconstructed context.
+        if (badge === 'near-best' || badge === 'good' || bad) return badge;
+        return null;
+    }
+
+    const gain = context.opponentImmediateGain;
+    const victimType = gain && gain.victimType;
+
+    // 6. The only legal move is more specific than any quality message.
+    if (context.legalCount === 1) return 'only-legal';
+
+    // 7–9. Promotions.
+    if (badge === 'best' && context.bestIsPromotion === true) return 'best-promotion';
+    if (badge !== 'best' && context.playedIsPromotion === true) return 'imperfect-promotion';
+    if (bad && loss !== null && loss > 90 &&
+        context.bestIsPromotion === true && context.playedIsPromotion !== true) {
+        return 'missed-promotion';
+    }
+
+    // 10–13. Context-specific and generic exact best moves.
+    if (badge === 'best') {
+        if (record.inCheckBefore === true) return 'best-check-defense';
+        if (context.bestCapture === true) return 'best-capture';
+        if (record.bestGivesCheck === true) return 'best-check';
+        return 'best-quiet';
+    }
+
+    // 14–15. Near-best and good moves only have the promotion exception above.
+    if (badge === 'near-best') return 'near-best';
+    if (badge === 'good') return 'good';
+    if (!bad) return null;
+
+    // 16–21. Bad moves: concrete reason first, then missed chances, then the
+    // generic quality text in step 22.
+    if (record.inCheckBefore === true) return 'bad-check-defense';
+    if (context.playedCapture === true) return 'bad-capture';
+    if (gain && HANG_KEYS[victimType]) return HANG_KEYS[victimType];
+    if (context.bestCapture === true && context.playedCapture !== true) {
+        return 'missed-capture';
+    }
+    if (record.bestGivesCheck === true && record.givesCheck !== true) {
+        return 'missed-check';
+    }
+    if (bestScore !== null && playedScore !== null &&
+        bestScore > 100 && playedScore <= 0) {
+        return 'lost-win';
+    }
+    return badge;
+}
+
+/** Replaces `{потеря}` and `{фигура}` in a selected template. */
+function formatReviewMessage(key, record = {}, context = null) {
+    const template = REVIEW_MESSAGES[key];
+    if (!template) return null;
+    const lossText = formatLossValue(record && record.loss);
+    const gain = context && context.opponentImmediateGain;
+    const pieceText = minorPieceName(gain && gain.victimType);
+    return template
+        .replace(/\{потеря\}/g, lossText)
+        .replace(/\{фигура\}/g, pieceText);
+}
+
+/**
+ * Selects and formats one message for a finished analysis record. The caller
+ * escapes the returned text before inserting it into HTML.
+ */
+function reviewMessageFor(record, context = null) {
+    const key = selectReviewMessageKey(record, context);
+    if (!key) return null;
+    return formatReviewMessage(key, record, context);
+}
+
+/**
  * Chess Durak — post-game review.
  *
  * The module builds a compact, immutable copy of a finished game, analyses the
@@ -4361,10 +4575,11 @@ function notationForAria(notation) {
 }
 
 /**
- * Applies the played move once to a clone and reports the board outcome
- * (§17.11). One cheap `applyMoveCore`; no extra search is started.
+ * Applies the played move once to a clone and reports both the board outcome
+ * (§17.11) and the resulting state. The state is reused by the situation
+ * context so the move is never applied twice.
  */
-function describeMoveOutcome(state, ply) {
+function applyMoveOutcomeWithState(state, ply) {
     const outcome = {
         inCheckBefore: !!state &&
             (state.status === 'check' || state.status === 'checkmate'),
@@ -4372,7 +4587,7 @@ function describeMoveOutcome(state, ply) {
         givesMate: false,
         status: state ? state.status : null
     };
-    if (!state || !ply || !ply.from || !ply.to) return outcome;
+    if (!state || !ply || !ply.from || !ply.to) return { outcome, after: null };
     let after;
     try {
         after = state.cloneState();
@@ -4383,12 +4598,175 @@ function describeMoveOutcome(state, ply) {
             { trackRepetition: false }
         );
     } catch (error) {
-        return outcome;
+        return { outcome, after: null };
     }
     outcome.givesCheck = after.status === 'check' || after.status === 'checkmate';
     outcome.givesMate = after.status === 'checkmate';
     outcome.status = after.status;
-    return outcome;
+    return { outcome, after };
+}
+
+/**
+ * Applies the played move once to a clone and reports the board outcome
+ * (§17.11). One cheap `applyMoveCore`; no extra search is started.
+ */
+function describeMoveOutcome(state, ply) {
+    return applyMoveOutcomeWithState(state, ply).outcome;
+}
+
+/**
+ * Material values of the approved simulation heuristic. The king is
+ * deliberately worth 0 here (unlike the search's PIECE_VALUES).
+ */
+const SITUATION_VALUES = Object.freeze({
+    P: 100, N: 320, B: 330, R: 500, Q: 900, K: 0
+});
+
+/**
+ * Best immediate material gain for the side to move after the played move.
+ * Mirrors collect.mjs → bestImmediateGain(): only legal captures with
+ * gain > 0, victim value minus the cheapest legal recapture on the target
+ * square. This is a short static exchange estimate, not an AI search.
+ */
+function bestImmediateGainForState(state) {
+    if (!state || !state.board || typeof state.turn !== 'string') return null;
+    const moves = GameRules.getAllLegalMoves(state.board, state.turn);
+    let best = null;
+    for (const move of moves) {
+        if (!move.isCapture) continue;
+        const victim = state.board.getPiece(move.to.r, move.to.c);
+        if (!victim) continue;
+        const victimValue = SITUATION_VALUES[victim.type] || 0;
+        let recaptureValue = Infinity;
+        try {
+            const after = state.cloneState();
+            const result = after.applyMoveCore(
+                move.from.r, move.from.c,
+                move.to.r, move.to.c,
+                null,
+                { trackRepetition: false }
+            );
+            if (result && Array.isArray(result.opponentMoves)) {
+                for (const reply of result.opponentMoves) {
+                    if (reply.to.r !== move.to.r || reply.to.c !== move.to.c ||
+                        !reply.isCapture) continue;
+                    const recapturer = after.board.getPiece(reply.from.r, reply.from.c);
+                    if (recapturer) {
+                        recaptureValue = Math.min(
+                            recaptureValue,
+                            SITUATION_VALUES[recapturer.type] || 0
+                        );
+                    }
+                }
+            }
+        } catch (error) {
+            /* ignore malformed reply positions */
+        }
+        const gain = victimValue -
+            (Number.isFinite(recaptureValue) ? recaptureValue : 0);
+        if (gain > 0 && (!best || gain > best.gain)) {
+            best = { gain, victimType: victim.type };
+        }
+    }
+    return best;
+}
+
+/**
+ * True when the opponent has a legal move that mates immediately after the
+ * played move. Mirrors collect.mjs → allowsMateIn1().
+ */
+function allowsMateInOne(stateAfter, opponentColor) {
+    if (!stateAfter || stateAfter.status === 'checkmate' ||
+        stateAfter.status === 'stalemate') return false;
+    const moves = GameRules.getAllLegalMoves(stateAfter.board, opponentColor);
+    const promoRank = opponentColor === 'white' ? 0 : 7;
+    for (const move of moves) {
+        try {
+            const after = stateAfter.cloneState();
+            const pawn = after.board.getPiece(move.from.r, move.from.c);
+            let choice = null;
+            if (pawn && pawn.type === 'P' && move.to.r === promoRank) {
+                choice = {
+                    type: 'Q',
+                    suit: after.suitsReset ? null : (pawn.suit || null)
+                };
+            }
+            after.applyMoveCore(
+                move.from.r, move.from.c,
+                move.to.r, move.to.c,
+                choice,
+                { trackRepetition: false }
+            );
+            if (after.status === 'checkmate' && after.winner === opponentColor) {
+                return true;
+            }
+        } catch (error) {
+            /* ignore malformed reply positions */
+        }
+    }
+    return false;
+}
+
+/**
+ * Compact, read-only context used to choose a typical review message.
+ * `opponentImmediateGain` is only computed for bad moves and
+ * `allowsMateIn1` only for a mated position that was not already lost by
+ * force before the move, exactly as required by the message cascade.
+ */
+function buildSituationContext({
+    before, afterPlayed, move, analysis, bestPromotion, playedPromotion, legalCount
+}) {
+    if (!before || !before.board || typeof before.board.getPiece !== 'function' ||
+        !move) return null;
+    const color = move.color || before.turn;
+    const opponent = color === 'white' ? 'black' : 'white';
+    const promoRank = color === 'white' ? 0 : 7;
+    const best = analysis && analysis.best ? analysis.best : null;
+    const bestPiece = best && best.from
+        ? before.board.getPiece(best.from.r, best.from.c)
+        : null;
+    const bestTarget = best && best.to
+        ? before.board.getPiece(best.to.r, best.to.c)
+        : null;
+    const playedPiece = move.from
+        ? before.board.getPiece(move.from.r, move.from.c)
+        : null;
+    const playedTarget = move.to
+        ? before.board.getPiece(move.to.r, move.to.c)
+        : null;
+
+    const bestIsPromotion = !!(bestPiece &&
+        bestPiece.color === color && bestPiece.type === 'P' &&
+        (bestPromotion ||
+            (best && best.to && best.to.r === promoRank)));
+    const playedIsPromotion = !!(playedPiece &&
+        playedPiece.color === color && playedPiece.type === 'P' &&
+        move.to && move.to.r === promoRank);
+    const bestCapture = !!(bestTarget && bestTarget.color === opponent);
+    const playedCapture = !!(playedTarget && playedTarget.color === opponent);
+
+    const badge = analysis && analysis.badge;
+    const bad = badge === 'inaccuracy' || badge === 'mistake' ||
+        badge === 'blunder';
+    const opponentImmediateGain = bad && afterPlayed
+        ? bestImmediateGainForState(afterPlayed)
+        : null;
+    const bestScore = analysis && analysis.bestScore;
+    const allowsMateIn1 = badge === 'mated' &&
+        Number.isFinite(bestScore) && bestScore > -MATE_THRESHOLD &&
+        afterPlayed
+        ? allowsMateInOne(afterPlayed, opponent)
+        : false;
+
+    return {
+        legalCount: Number.isFinite(legalCount) ? legalCount : null,
+        bestIsPromotion,
+        playedIsPromotion,
+        bestCapture,
+        playedCapture,
+        opponentImmediateGain,
+        allowsMateIn1
+    };
 }
 
 /** Queen promotion when a pawn reaches its last rank (review uses Q only). */
@@ -5389,7 +5767,23 @@ class ReviewController {
             loss <= REVIEW_BEST_EPSILON;
         const rank = exactBest ? 1 : 2;
         const badge = classifyReview(loss, bestScore, playedScore, exactBest);
-        const outcome = describeMoveOutcome(state, ply);
+        // The played move is applied once: its outcome and the after-move
+        // state (reused by the situation context) come from the same copy.
+        const playedApplication = applyMoveOutcomeWithState(state, ply);
+        const outcome = playedApplication.outcome;
+        const situationContext = buildSituationContext({
+            before: state,
+            afterPlayed: playedApplication.after,
+            move: ply,
+            analysis: {
+                best: bestMove,
+                bestScore,
+                badge: badge.key
+            },
+            bestPromotion,
+            playedPromotion,
+            legalCount: legalMoves.length
+        });
         // The card prints the best move with the same check/mate suffix the
         // engine writes into played notation (§17.12), so the alternative is
         // applied once here instead of on every render.
@@ -5416,7 +5810,8 @@ class ReviewController {
             bestGivesMate: bestOutcome.givesMate,
             depth: bestDepth,
             playedDepth,
-            fallback
+            fallback,
+            situationContext
         };
     }
 
@@ -5954,6 +6349,63 @@ class ReviewController {
     }
 
     /**
+     * Read-only fallback for legacy cached records that have no stored
+     * `situationContext`. Rebuilds the same compact context from the before
+     * snapshot, the played move and the analysed best move. Never mutates the
+     * record or the snapshot; returns `null` when reconstruction fails.
+     */
+    buildSituationContext(current, analysis, bestPromotion, playedPromotion) {
+        try {
+            if (!current || !current.before || !current.move ||
+                !analysis || analysis.error) return null;
+            const move = current.move;
+            if (!move.from || !move.to) return null;
+            const before = hydrateSnapshot(current.before);
+            if (!before || !before.board ||
+                typeof before.board.getPiece !== 'function') return null;
+            const afterPlayed = before.cloneState();
+            afterPlayed.applyMoveCore(
+                move.from.r, move.from.c,
+                move.to.r, move.to.c,
+                playedPromotion || move.promotionChoice || null,
+                { trackRepetition: false }
+            );
+            const legalMoves = GameRules.getAllLegalMoves(
+                before.board, move.color || before.turn);
+            return buildSituationContext({
+                before,
+                afterPlayed,
+                move,
+                analysis,
+                bestPromotion,
+                playedPromotion,
+                legalCount: legalMoves.length
+            });
+        } catch (error) {
+            return null;
+        }
+    }
+
+    /**
+     * Typical explanation for a finished analysis record. Uses the stored
+     * context when present, otherwise the read-only legacy fallback. The
+     * returned text is not escaped yet.
+     */
+    reviewMessageFor(current, analysis, bestPromotion = null, playedPromotion = null) {
+        if (!analysis || analysis.error) return null;
+        let context = analysis.situationContext;
+        if (!context || typeof context !== 'object') {
+            context = this.buildSituationContext(
+                current, analysis, bestPromotion, playedPromotion);
+        }
+        try {
+            return reviewMessageFor(analysis, context);
+        } catch (error) {
+            return null;
+        }
+    }
+
+    /**
      * Exact best move: either the flag stored by analyzePly() or, for legacy
      * cached records, the same rule — identical squares + promotion type/suit
      * and a loss within epsilon.
@@ -6178,18 +6630,15 @@ class ReviewController {
         const retry = '<button type="button" class="btn-text-action review-retry" data-action="retry">Повторить</button>';
 
         if (current.start) {
-            const startSide = this.sideInfo(this.startColor());
             refs.currentCard.innerHTML =
                 `<p class="review-current-title">Начальная позиция</p>` +
-                `<p class="review-current-text">Позиция до первого полухода. Ход ${startSide.genitive}.</p>` +
-                `<p class="review-current-note">Стрелки и разбор хода не показываются.</p>`;
+                `<p class="review-current-text">Позиция до первого хода</p>`;
             return;
         }
         if (current.final) {
             refs.currentCard.innerHTML =
                 `<p class="review-current-title">Конечная позиция</p>` +
-                `<p class="review-current-text">${escapeHtml(describeResult(this.session))}</p>` +
-                `<p class="review-current-note">Итоговая доска; разбор хода не показывается.</p>`;
+                `<p class="review-current-text">${escapeHtml(describeResult(this.session))}</p>`;
             return;
         }
         if (current.event) {
@@ -6231,6 +6680,11 @@ class ReviewController {
         const bestPromotion = this.bestPromotionFor(current, analysis);
         const playedPromotion = this.playedPromotionFor(current);
         const exactBest = this.isExactBestRecord(current, bestPromotion, playedPromotion);
+        const message = this.reviewMessageFor(
+            current, analysis, bestPromotion, playedPromotion);
+        const messageHtml = message
+            ? `<p class="review-current-message">${escapeHtml(message)}</p>`
+            : '';
         const bestLabel = moveLabel(sourceBoard, analysis.best, bestPromotion);
         const bestSuffix = analysis.bestGivesMate ? '#' : (analysis.bestGivesCheck ? '+' : '');
         const playedLabel = moveLabel(sourceBoard, current.move, playedPromotion);
@@ -6258,6 +6712,7 @@ class ReviewController {
 
         refs.currentCard.innerHTML =
             `<p class="review-current-title">Ход ${current.move.index} — ${side.word} <span class="review-badge badge-${badge.key}">${badge.icon}</span> ${escapeHtml(label)}</p>` +
+            messageHtml +
             `<p class="review-current-line">${bestLead}: <strong>${escapeHtml(bestText)}</strong></p>` +
             promotionNote +
             `<p class="review-current-line">Сыграно: <strong>${played}</strong></p>` +
